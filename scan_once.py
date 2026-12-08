@@ -27,18 +27,19 @@ exchange = ccxt.okx({
     'options': {'defaultType': 'spot'}
 })
 
-# ========== COOLDOWN LOGIC ==========
-def load_cooldowns():
+# ========== STATE (cooldowns + open signals) ==========
+def load_state():
     if os.path.exists(COOLDOWN_FILE):
         try:
             with open(COOLDOWN_FILE, 'r') as f:
-                return json.load(f)
-        except: return {}
-    return {}
+                data = json.load(f)
+                return data.get('cooldowns', {}), data.get('signals', [])
+        except: return {}, []
+    return {}, []
 
-def save_cooldowns(data):
+def save_state(cooldowns, signals):
     with open(COOLDOWN_FILE, 'w') as f:
-        json.dump(data, f)
+        json.dump({'cooldowns': cooldowns, 'signals': signals}, f)
 
 # ========== INDICATORS ==========
 def add_indicators(df):
@@ -125,11 +126,83 @@ def check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull=True):
     details['btc'] = f"BTC:{'✅' if btc_bull else '❌'}"
     return score, details
 
+def fetch_current_prices(symbols):
+    try:
+        tickers = exchange.fetch_tickers(symbols)
+        return {s: t['last'] for s, t in tickers.items() if t.get('last')}
+    except: return {}
+
+def send_telegram(text, parse_mode='Markdown'):
+    try:
+        res = requests.post(f"{API_URL}/sendMessage", json={"chat_id": CHAT_ID, "text": text, "parse_mode": parse_mode}, timeout=10)
+        return res.status_code == 200
+    except: return False
+
 def main():
     print(f"🔍 Scan: {datetime.now(timezone.utc).isoformat()}")
-    cooldowns = load_cooldowns()
+    cooldowns, open_signals = load_state()
     now_ts = time.time()
 
+    # === 1. Check open signals for TP/SL hits ===
+    if open_signals:
+        symbols = [s['symbol'] for s in open_signals]
+        prices = fetch_current_prices(symbols)
+        still_open = []
+        for sig in open_signals:
+            sym = sig['symbol']
+            cur = prices.get(sym)
+            if cur is None:
+                still_open.append(sig)
+                continue
+
+            entry = sig['entry']
+            sl = sig['sl']
+            tp1 = sig['tp1']
+            tp2 = sig['tp2']
+            status = sig.get('status', 'OPEN')
+
+            if status == 'OPEN':
+                if cur <= sl:
+                    msg = (f"🛡 **SL VURULDU**: {sym}\n"
+                           f"Entry: `{entry:.6f}` | SL: `{sl:.6f}`\n"
+                           f"Cari: `{cur:.6f}`")
+                    send_telegram(msg)
+                    print(f"🛡 SL: {sym}")
+                    continue  # closed
+                elif cur >= tp2:
+                    msg = (f"🎯 **TP2 VURULDU**: {sym}\n"
+                           f"Entry: `{entry:.6f}` | TP2: `{tp2:.6f}`\n"
+                           f"Cari: `{cur:.6f}`")
+                    send_telegram(msg)
+                    print(f"🎯 TP2: {sym}")
+                    continue  # closed
+                elif cur >= tp1:
+                    msg = (f"✅ **TP1 VURULDU**: {sym}\n"
+                           f"Entry: `{entry:.6f}` | TP1: `{tp1:.6f}`\n"
+                           f"Cari: `{cur:.6f}`")
+                    send_telegram(msg)
+                    sig['status'] = 'TP1'
+                    print(f"✅ TP1: {sym}")
+            elif status == 'TP1':
+                if cur <= sl:
+                    msg = (f"🛡 **SL VURULDU (TP1 sonra)**: {sym}\n"
+                           f"Cari: `{cur:.6f}`")
+                    send_telegram(msg)
+                    print(f"🛡 SL (after TP1): {sym}")
+                    continue
+                elif cur >= tp2:
+                    msg = (f"🎯 **TP2 VURULDU**: {sym}\n"
+                           f"Entry: `{entry:.6f}` | TP2: `{tp2:.6f}`\n"
+                           f"Cari: `{cur:.6f}`")
+                    send_telegram(msg)
+                    print(f"🎯 TP2: {sym}")
+                    continue
+
+            still_open.append(sig)
+
+        open_signals = still_open
+
+    # === 2. Scan for new signals ===
     btc_bull = get_btc_trend()
     print(f"₿ BTC trend: {'bullish ✅' if btc_bull else 'bearish ❌'}")
 
@@ -145,6 +218,11 @@ def main():
                 print(f"  {sym} skip (cooldown)")
                 continue
 
+        # Don't signal if already open
+        if any(s['symbol'] == sym for s in open_signals):
+            print(f"  {sym} skip (already open)")
+            continue
+
         df_15m, df_1h, df_4h = fetch_ohlcv(sym, '15m'), fetch_ohlcv(sym, '1h'), fetch_ohlcv(sym, '4h')
         score, details = check_confluence(sym, df_15m, df_1h, df_4h, btc_bull)
         d = " | ".join(details.values())
@@ -159,14 +237,21 @@ def main():
                    f"🎯 **TP1**: `{tp1:.6f}` (+3%)\n🎯 **TP2**: `{tp2:.6f}` (+5%)\n\n"
                    f"📊 **Detallar:**\n{d}")
 
-            res = requests.post(f"{API_URL}/sendMessage", json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"})
-            if res.status_code == 200:
+            if send_telegram(msg):
                 signals_sent += 1
                 cooldowns[sym] = now_ts
+                open_signals.append({
+                    'symbol': sym,
+                    'entry': entry,
+                    'sl': sl,
+                    'tp1': tp1,
+                    'tp2': tp2,
+                    'status': 'OPEN'
+                })
                 print(f"✅ Göndərildi: {sym}")
 
-    save_cooldowns(cooldowns)
-    print(f"🏁 Bitdi. {signals_sent} siqnal.")
+    save_state(cooldowns, open_signals)
+    print(f"🏁 Bitdi. {signals_sent} yeni siqnal. Açıq: {len(open_signals)}")
 
 if __name__ == "__main__":
     main()
