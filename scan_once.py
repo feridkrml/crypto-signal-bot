@@ -134,7 +134,7 @@ def main():
         df_15m, df_1h, df_4h = fetch_ohlcv(sym, '15m'), fetch_ohlcv(sym, '1h'), fetch_ohlcv(sym, '4h')
         score, details = check_confluence(sym, df_15m, df_1h, df_4h)
         d = " | ".join(details.values())
-        print(f"  {sym} | Score: {score}/4 | {d}")
+        print(f"  {sym} | Score: {score}/5 | {d}")
 
         if score >= 3:
             entry = df_15m.iloc[-1]['close']
