@@ -1,0 +1,1 @@
+web: python telegram_signal_bot.py
