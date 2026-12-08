@@ -17,6 +17,7 @@ CHAT_ID = os.getenv('CHAT_ID')
 API_URL = f"https://api.telegram.org/bot{API_TOKEN}"
 COOLDOWN_FILE = 'last_sent.json'
 COOLDOWN_HOURS = 2  # Eyni coin üçün 2 saat gözlə
+SL_PCT = 2  # SL sabit faiz: -2%
 
 if not API_TOKEN or not CHAT_ID:
     raise ValueError("TELEGRAM_TOKEN və CHAT_ID tələb olunur")
@@ -151,11 +152,12 @@ def main():
 
         if score >= 3:
             entry = df_15m.iloc[-1]['close']
-            atr = df_15m.iloc[-1]['atr']
-            sl, tp1, tp2 = entry - 1.5*atr, entry*1.03, entry*1.05
+            sl = entry * (1 - SL_PCT / 100)
+            tp1, tp2 = entry * 1.03, entry * 1.05
 
-            msg = (f"🚀 **SİQNAL**: {sym}\n💰 **Entry**: `{entry:.6f}`\n🛡 **SL**: `{sl:.6f}`\n"
-                   f"🎯 **TP1**: `{tp1:.6f}` (+3%)\n🎯 **TP2**: `{tp2:.6f}` (+5%)")
+            msg = (f"🚀 **SİQNAL**: {sym} (Score: {score}/5)\n💰 **Entry**: `{entry:.6f}`\n🛡 **SL**: `{sl:.6f}` (-{SL_PCT}%)\n"
+                   f"🎯 **TP1**: `{tp1:.6f}` (+3%)\n🎯 **TP2**: `{tp2:.6f}` (+5%)\n\n"
+                   f"📊 **Detallar:**\n{d}")
 
             res = requests.post(f"{API_URL}/sendMessage", json={"chat_id": CHAT_ID, "text": msg, "parse_mode": "Markdown"})
             if res.status_code == 200:
