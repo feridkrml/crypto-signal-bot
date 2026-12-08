@@ -2,7 +2,7 @@ name: Crypto Signal Bot
 
 on:
   schedule:
-    - cron: '*/15 * * * *'  # Hər 15 dəqiqə
+    - cron: '*/5 * * * *'  # Hər 5 dəqiqə
   workflow_dispatch:        # Manual başlatma
 
 permissions:
