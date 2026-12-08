@@ -93,14 +93,26 @@ def check_confluence(symbol, df_15m, df_1h, df_4h):
     l15, l1h, l4h = df_15m.iloc[-1], df_1h.iloc[-1], df_4h.iloc[-1]
     score, details = 0, {}
     # 1 HTF Trend
-    score += (l1h['ema_50'] > l1h['ema_200'] and l4h['ema_50'] > l4h['ema_200'])
+    t1h = l1h['ema_50'] > l1h['ema_200']
+    t4h = l4h['ema_50'] > l4h['ema_200']
+    p1 = t1h and t4h; score += p1
+    details['trend'] = f"Trend:1h{'✅' if t1h else '❌'} 4h{'✅' if t4h else '❌'}"
     # 2 Momentum
-    score += (40 < l15['rsi'] < 60 and l15['macd_hist'] > 0)
+    rsi_ok = 40 < l15['rsi'] < 60
+    macd_ok = l15['macd_hist'] > 0
+    p2 = rsi_ok and macd_ok; score += p2
+    details['momentum'] = f"Mom:RSI{l15['rsi']:.0f}{'✅' if rsi_ok else '❌'} MACD{'✅' if macd_ok else '❌'}"
     # 3 BB Squeeze
-    score += (l15['bb_width'] < 0.07 and l15['bb_pos'] < 0.5)
+    bb_sq = l15['bb_width'] < 0.07
+    bb_pos = l15['bb_pos'] < 0.5
+    p3 = bb_sq and bb_pos; score += p3
+    details['bb'] = f"BB:W{l15['bb_width']:.3f}{'✅' if bb_sq else '❌'} Pos{l15['bb_pos']:.2f}{'✅' if bb_pos else '❌'}"
     # 4 Volume
-    score += (l15['vol_ratio'] > 1.3 and l15['cvd'] > 0)
-    return score, {}
+    vol_ok = l15['vol_ratio'] > 1.3
+    cvd_ok = l15['cvd'] > 0
+    p4 = vol_ok and cvd_ok; score += p4
+    details['volume'] = f"Vol:{l15['vol_ratio']:.2f}x{'✅' if vol_ok else '❌'} CVD{'✅' if cvd_ok else '❌'}"
+    return score, details
 
 def main():
     print(f"🔍 Scan: {datetime.now(timezone.utc).isoformat()}")
@@ -120,8 +132,9 @@ def main():
                 continue
 
         df_15m, df_1h, df_4h = fetch_ohlcv(sym, '15m'), fetch_ohlcv(sym, '1h'), fetch_ohlcv(sym, '4h')
-        score, _ = check_confluence(sym, df_15m, df_1h, df_4h)
-        print(f"  {sym} | Score: {score}/5")
+        score, details = check_confluence(sym, df_15m, df_1h, df_4h)
+        d = " | ".join(details.values())
+        print(f"  {sym} | Score: {score}/4 | {d}")
 
         if score >= 3:
             entry = df_15m.iloc[-1]['close']
