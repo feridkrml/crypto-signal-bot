@@ -16,8 +16,12 @@ API_TOKEN = os.getenv('TELEGRAM_TOKEN')
 CHAT_ID = os.getenv('CHAT_ID')
 API_URL = f"https://api.telegram.org/bot{API_TOKEN}"
 COOLDOWN_FILE = 'last_sent.json'
-COOLDOWN_HOURS = 2  # Eyni coin üçün 2 saat gözlə
-SL_PCT = 2  # SL sabit faiz: -2%
+COOLDOWN_HOURS = 2
+SL_PCT = 2
+
+# Google Sheets
+GOOGLE_CREDS_JSON = os.getenv('GOOGLE_SERVICE_ACCOUNT_JSON')
+GOOGLE_SHEET_ID = os.getenv('GOOGLE_SHEET_ID')
 
 if not API_TOKEN or not CHAT_ID:
     raise ValueError("TELEGRAM_TOKEN və CHAT_ID tələb olunur")
@@ -27,19 +31,93 @@ exchange = ccxt.okx({
     'options': {'defaultType': 'spot'}
 })
 
-# ========== STATE (cooldowns + open signals) ==========
+# ========== STATE ==========
 def load_state():
     if os.path.exists(COOLDOWN_FILE):
         try:
             with open(COOLDOWN_FILE, 'r') as f:
                 data = json.load(f)
-                return data.get('cooldowns', {}), data.get('signals', [])
-        except: return {}, []
-    return {}, []
+                return (
+                    data.get('cooldowns', {}),
+                    data.get('signals', []),
+                    data.get('history', [])
+                )
+        except: return {}, [], []
+    return {}, [], []
 
-def save_state(cooldowns, signals):
+def save_state(cooldowns, signals, history):
     with open(COOLDOWN_FILE, 'w') as f:
-        json.dump({'cooldowns': cooldowns, 'signals': signals}, f)
+        json.dump({
+            'cooldowns': cooldowns,
+            'signals': signals,
+            'history': history
+        }, f)
+
+# ========== GOOGLE SHEETS ==========
+def get_gsheet():
+    if not GOOGLE_CREDS_JSON or not GOOGLE_SHEET_ID:
+        return None
+    try:
+        import gspread
+        from google.oauth2.service_account import Credentials
+        creds_dict = json.loads(GOOGLE_CREDS_JSON)
+        creds = Credentials.from_service_account_info(creds_dict, scopes=[
+            'https://www.googleapis.com/auth/spreadsheets'
+        ])
+        client = gspread.authorize(creds)
+        return client.open_by_key(GOOGLE_SHEET_ID)
+    except Exception as e:
+        print(f"Google Sheets connect error: {e}")
+        return None
+
+def sync_to_sheet(open_signals, history):
+    sheet = get_gsheet()
+    if not sheet: return
+    try:
+        # --- AÇIQ SİQNALLAR ---
+        try:
+            ws_open = sheet.worksheet("Açık Siqnallar")
+        except Exception:
+            ws_open = sheet.add_worksheet(title="Açık Siqnallar", rows=100, cols=10)
+        ws_open.clear()
+        ws_open.append_row(["Simvol", "Entry", "SL (-2%)", "TP1 (+3%)", "TP2 (+5%)", "Status", "Yazılma Vəxti"])
+        for s in open_signals:
+            ws_open.append_row([
+                s.get('symbol',''),
+                f"{s.get('entry',0):.6f}",
+                f"{s.get('sl',0):.6f}",
+                f"{s.get('tp1',0):.6f}",
+                f"{s.get('tp2',0):.6f}",
+                s.get('status','OPEN'),
+                s.get('entry_time','')
+            ])
+
+        # --- TARİXÇƏ (yeni sətrlər only) ---
+        try:
+            ws_hist = sheet.worksheet("Tarixçə")
+        except Exception:
+            ws_hist = sheet.add_worksheet(title="Tarixçə", rows=1000, cols=8)
+            ws_hist.append_row(["Simvol", "Hadise", "Qiymət", "Vəxt", "Detallar", "Entry", "SL", "TP1", "TP2"])
+
+        new_rows = []
+        for h in history:
+            if h.get('synced'): continue
+            new_rows.append([
+                h.get('symbol',''),
+                h.get('event',''),
+                f"{h.get('price',0):.6f}" if h.get('price') is not None else '',
+                h.get('time',''),
+                h.get('details',''),
+                h.get('entry',''),
+                h.get('sl',''),
+                h.get('tp1',''),
+                h.get('tp2','')
+            ])
+            h['synced'] = True
+        if new_rows:
+            ws_hist.append_rows(new_rows, value_input_option='USER_ENTERED')
+    except Exception as e:
+        print(f"Sheet sync error: {e}")
 
 # ========== INDICATORS ==========
 def add_indicators(df):
@@ -83,7 +161,6 @@ def get_candidates():
     try:
         tickers = exchange.fetch_tickers()
         cand = []
-        # Çıxarılacaq: stabil münəzikə, alt, kredi/veledi tokenləri
         skip_bases = {'USDC', 'USDT', 'USD', 'USDD', 'USDP', 'FDUSD', 'TUSD', 'PYUSD', 'EUR', 'GBP', 'TRY', 'XAUT'}
         leveraged_suffixes = ('3L', '3S', '5L', '5S', 'BULL', 'BEAR', 'HEDGE')
         for sym, t in tickers.items():
@@ -107,27 +184,22 @@ def check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull=True):
     if not all([df_15m is not None, df_1h is not None, df_4h is not None]): return 0, {}
     l15, l1h, l4h = df_15m.iloc[-1], df_1h.iloc[-1], df_4h.iloc[-1]
     score, details = 0, {}
-    # 1 HTF Trend
     t1h = l1h['ema_50'] > l1h['ema_200']
     t4h = l4h['ema_50'] > l4h['ema_200']
     p1 = t1h and t4h; score += p1
     details['trend'] = f"Trend:1h{'✅' if t1h else '❌'} 4h{'✅' if t4h else '❌'}"
-    # 2 Momentum
     rsi_ok = 40 < l15['rsi'] < 60
     macd_ok = l15['macd_hist'] > 0
     p2 = rsi_ok and macd_ok; score += p2
     details['momentum'] = f"Mom:RSI{l15['rsi']:.0f}{'✅' if rsi_ok else '❌'} MACD{'✅' if macd_ok else '❌'}"
-    # 3 BB Squeeze
     bb_sq = l15['bb_width'] < 0.07
     bb_pos = l15['bb_pos'] < 0.5
     p3 = bb_sq and bb_pos; score += p3
     details['bb'] = f"BB:W{l15['bb_width']:.3f}{'✅' if bb_sq else '❌'} Pos{l15['bb_pos']:.2f}{'✅' if bb_pos else '❌'}"
-    # 4 Volume
     vol_ok = l15['vol_ratio'] > 1.3
     cvd_ok = l15['cvd'] > 0
     p4 = vol_ok and cvd_ok; score += p4
     details['volume'] = f"Vol:{l15['vol_ratio']:.2f}x{'✅' if vol_ok else '❌'} CVD{'✅' if cvd_ok else '❌'}"
-    # 5 BTC
     p5 = btc_bull; score += p5
     details['btc'] = f"BTC:{'✅' if btc_bull else '❌'}"
     return score, details
@@ -146,8 +218,9 @@ def send_telegram(text, parse_mode='Markdown'):
 
 def main():
     print(f"🔍 Scan: {datetime.now(timezone.utc).isoformat()}")
-    cooldowns, open_signals = load_state()
+    cooldowns, open_signals, history = load_state()
     now_ts = time.time()
+    now_iso = datetime.now(timezone.utc).isoformat()
 
     # === 1. Check open signals for TP/SL hits ===
     if open_signals:
@@ -166,43 +239,37 @@ def main():
             tp1 = sig['tp1']
             tp2 = sig['tp2']
             status = sig.get('status', 'OPEN')
+            hit = None
 
             if status == 'OPEN':
                 if cur <= sl:
-                    msg = (f"🛡 **SL VURULDU**: {sym}\n"
-                           f"Entry: `{entry:.6f}` | SL: `{sl:.6f}`\n"
-                           f"Cari: `{cur:.6f}`")
-                    send_telegram(msg)
-                    print(f"🛡 SL: {sym}")
-                    continue  # closed
+                    hit = 'SL'
                 elif cur >= tp2:
-                    msg = (f"🎯 **TP2 VURULDU**: {sym}\n"
-                           f"Entry: `{entry:.6f}` | TP2: `{tp2:.6f}`\n"
-                           f"Cari: `{cur:.6f}`")
-                    send_telegram(msg)
-                    print(f"🎯 TP2: {sym}")
-                    continue  # closed
+                    hit = 'TP2'
                 elif cur >= tp1:
-                    msg = (f"✅ **TP1 VURULDU**: {sym}\n"
-                           f"Entry: `{entry:.6f}` | TP1: `{tp1:.6f}`\n"
-                           f"Cari: `{cur:.6f}`")
-                    send_telegram(msg)
+                    hit = 'TP1'
                     sig['status'] = 'TP1'
-                    print(f"✅ TP1: {sym}")
             elif status == 'TP1':
                 if cur <= sl:
-                    msg = (f"🛡 **SL VURULDU (TP1 sonra)**: {sym}\n"
-                           f"Cari: `{cur:.6f}`")
-                    send_telegram(msg)
-                    print(f"🛡 SL (after TP1): {sym}")
-                    continue
+                    hit = 'SL'
                 elif cur >= tp2:
-                    msg = (f"🎯 **TP2 VURULDU**: {sym}\n"
-                           f"Entry: `{entry:.6f}` | TP2: `{tp2:.6f}`\n"
-                           f"Cari: `{cur:.6f}`")
-                    send_telegram(msg)
-                    print(f"🎯 TP2: {sym}")
-                    continue
+                    hit = 'TP2'
+
+            if hit:
+                msg = {
+                    'TP1': f"✅ **TP1 VURULDU**: {sym}\nEntry: `{entry:.6f}` | TP1: `{tp1:.6f}`\nCari: `{cur:.6f}`",
+                    'TP2': f"🎯 **TP2 VURULDU**: {sym}\nEntry: `{entry:.6f}` | TP2: `{tp2:.6f}`\nCari: `{cur:.6f}`",
+                    'SL': f"🛡 **SL VURULDU**: {sym}\nEntry: `{entry:.6f}` | SL: `{sl:.6f}`\nCari: `{cur:.6f}`"
+                }[hit]
+                send_telegram(msg)
+                print(f"{hit}: {sym}")
+                history.append({
+                    'symbol': sym, 'event': hit, 'price': cur,
+                    'time': now_iso, 'details': f"Entry {entry:.6f} → {hit}",
+                    'entry': entry, 'sl': sl, 'tp1': tp1, 'tp2': tp2,
+                    'synced': False
+                })
+                continue  # closed, remove from open
 
             still_open.append(sig)
 
@@ -218,13 +285,10 @@ def main():
     for c in candidates:
         sym = c['symbol']
 
-        # Cooldown check
-        if sym in cooldowns:
-            if now_ts - cooldowns[sym] < COOLDOWN_HOURS * 3600:
-                print(f"  {sym} skip (cooldown)")
-                continue
+        if sym in cooldowns and now_ts - cooldowns[sym] < COOLDOWN_HOURS * 3600:
+            print(f"  {sym} skip (cooldown)")
+            continue
 
-        # Don't signal if already open
         if any(s['symbol'] == sym for s in open_signals):
             print(f"  {sym} skip (already open)")
             continue
@@ -249,16 +313,19 @@ def main():
                 signals_sent += 1
                 cooldowns[sym] = now_ts
                 open_signals.append({
-                    'symbol': sym,
-                    'entry': entry,
-                    'sl': sl,
-                    'tp1': tp1,
-                    'tp2': tp2,
-                    'status': 'OPEN'
+                    'symbol': sym, 'entry': entry, 'sl': sl, 'tp1': tp1, 'tp2': tp2,
+                    'status': 'OPEN', 'entry_time': now_iso
+                })
+                history.append({
+                    'symbol': sym, 'event': 'SİQNAL', 'price': entry,
+                    'time': now_iso, 'details': f"SL {sl:.6f}, TP1 {tp1:.6f}, TP2 {tp2:.6f}",
+                    'entry': entry, 'sl': sl, 'tp1': tp1, 'tp2': tp2,
+                    'synced': False
                 })
                 print(f"✅ Göndərildi: {sym}")
 
-    save_state(cooldowns, open_signals)
+    save_state(cooldowns, open_signals, history)
+    sync_to_sheet(open_signals, history)
     print(f"🏁 Bitdi. {signals_sent} yeni siqnal. Açıq: {len(open_signals)}")
 
 if __name__ == "__main__":

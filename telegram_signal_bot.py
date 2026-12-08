@@ -20,7 +20,7 @@ API_URL = f"https://api.telegram.org/bot{API_TOKEN}"
 if not API_TOKEN or not CHAT_ID:
     raise ValueError("TELEGRAM_TOKEN və CHAT_ID environment variable-lərinə tələb olunur")
 
-exchange = ccxt.bybit({
+exchange = ccxt.okx({
     'enableRateLimit': True,
     'options': {'defaultType': 'spot'}
 })
