@@ -2,7 +2,7 @@ name: Crypto Signal Bot
 
 on:
   schedule:
-    - cron: '7/5 * * * *'  # Hər saatın 02, 07, 12... dəqiqələrində
+    - cron: '3-58/5 * * * *'  # Hər saatın 02, 07, 12... dəqiqələrində
   workflow_dispatch:
 
 jobs:
