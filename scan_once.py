@@ -185,7 +185,7 @@ def main():
         score, details = check_confluence(sym, df_15m, df_1h, df_4h, True)
         print(f"  {sym} | Score: {score}/5")
 
-        if score >= 4:
+        if score >= 3:
             entry = df_15m.iloc[-1]['close']
             atr = df_15m.iloc[-1]['atr']
             sl, tp1, tp2, rr1, rr2 = calc_levels(entry, atr)
