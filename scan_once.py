@@ -21,6 +21,8 @@ import os
 import warnings
 import time
 import hashlib
+import traceback
+import math
 from datetime import datetime, timezone
 
 warnings.filterwarnings("ignore")
@@ -34,7 +36,6 @@ COOLDOWN_FILE = "last_sent.json"
 COOLDOWN_HOURS = 2
 SL_PCT = 2
 
-# Google Sheets
 GOOGLE_CREDS_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
 GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID")
 
@@ -45,6 +46,23 @@ exchange = ccxt.okx({
     "enableRateLimit": True,
     "options": {"defaultType": "spot"},
 })
+
+
+# ========== PRICE FORMATTING ==========
+def format_price(value):
+    """Show small-priced coins with enough decimals; calculations remain unrounded."""
+    if value is None:
+        return ""
+    try:
+        number = float(value)
+        if not math.isfinite(number):
+            return str(value)
+        if number == 0:
+            return "0"
+        decimals = max(6, min(18, int(-math.floor(math.log10(abs(number)))) + 6))
+        return f"{number:.{decimals}f}".rstrip("0").rstrip(".")
+    except (TypeError, ValueError, OverflowError):
+        return str(value)
 
 
 # ========== STATE ==========
@@ -59,34 +77,29 @@ def load_state():
                 data.get("history", []),
             )
         except Exception as e:
-            print(f"State load error: {e}")
+            print(f"State load error: {type(e).__name__}: {e!r}")
+            traceback.print_exc()
     return {}, [], []
 
 
 def save_state(cooldowns, open_signals, history):
-    """Persist state after the Sheets sync attempt, so synced flags are retained."""
     try:
         with open(COOLDOWN_FILE, "w", encoding="utf-8") as f:
             json.dump(
-                {
-                    "cooldowns": cooldowns,
-                    "signals": open_signals,
-                    "history": history,
-                },
-                f,
-                ensure_ascii=False,
-                indent=2,
+                {"cooldowns": cooldowns, "signals": open_signals, "history": history},
+                f, ensure_ascii=False, indent=2,
             )
     except Exception as e:
-        print(f"State save error: {e}")
+        print(f"State save error: {type(e).__name__}: {e!r}")
+        traceback.print_exc()
 
 
 # ========== GOOGLE SHEETS ==========
 def get_gsheet():
     if not GOOGLE_CREDS_JSON or not GOOGLE_SHEET_ID:
         print(
-            "Google Sheets bağlı deyil: "
-            "GOOGLE_SERVICE_ACCOUNT_JSON və/və ya GOOGLE_SHEET_ID Secret-i çatışmır."
+            "Google Sheets bağlı deyil: GOOGLE_SERVICE_ACCOUNT_JSON "
+            "və/və ya GOOGLE_SHEET_ID Secret-i çatışmır."
         )
         return None
 
@@ -95,34 +108,37 @@ def get_gsheet():
         from google.oauth2.service_account import Credentials
 
         creds_dict = json.loads(GOOGLE_CREDS_JSON)
+        scopes = [
+            "https://www.googleapis.com/auth/spreadsheets",
+            "https://www.googleapis.com/auth/drive",
+        ]
         credentials = Credentials.from_service_account_info(
-            creds_dict,
-            scopes=["https://www.googleapis.com/auth/spreadsheets"],
+            creds_dict, scopes=scopes
         )
         client = gspread.authorize(credentials)
-        return client.open_by_key(GOOGLE_SHEET_ID)
+        spreadsheet = client.open_by_key(GOOGLE_SHEET_ID)
+        print("Google Sheets: bağlantı yaradıldı.")
+        return spreadsheet
     except Exception as e:
-        print(f"Google Sheets connect error: {type(e).__name__}: {e}")
+        print(
+            "Google Sheets connect error: "
+            f"type={type(e).__name__}; repr={e!r}; args={getattr(e, 'args', None)!r}"
+        )
+        traceback.print_exc()
         return None
 
 
 def get_or_create_worksheet(spreadsheet, title, rows, cols):
     try:
         return spreadsheet.worksheet(title)
-    except Exception:
-        print(f"'{title}' vərəqi tapılmadı, yaradılır.")
-        return spreadsheet.add_worksheet(
-            title=title,
-            rows=rows,
-            cols=cols,
-        )
+    except Exception as e:
+        print(f"'{title}' vərəqi açılmadı ({type(e).__name__}: {e!r}); yaradılır.")
+        return spreadsheet.add_worksheet(title=title, rows=rows, cols=cols)
 
 
 def make_event_id(event):
-    """Stable ID prevents duplicate history rows if a workflow is retried."""
     if event.get("event_id"):
         return str(event["event_id"])
-
     identity = {
         "symbol": event.get("symbol", ""),
         "event": event.get("event", ""),
@@ -138,49 +154,43 @@ def make_event_id(event):
 
 
 def sync_to_sheet(open_signals, history):
-    """
-    Updates the live open-signals tab and appends unsynced history events.
-    History is marked synced only after Google Sheets confirms the append.
-    """
     spreadsheet = get_gsheet()
     if spreadsheet is None:
         return False
 
     all_ok = True
 
-    # --- OPEN SIGNALS TAB ---
+    # Open signals worksheet
     try:
         ws_open = get_or_create_worksheet(
             spreadsheet, "Açıq Siqnallar", rows=200, cols=10
         )
         open_rows = [[
             "Simvol", "Entry", "SL (-2%)", "TP1 (+3%)", "TP2 (+5%)",
-            "Status", "Yazılma vaxtı"
+            "Status", "Yazılma vaxtı",
         ]]
-
         for signal in open_signals:
             open_rows.append([
                 signal.get("symbol", ""),
-                signal.get("entry", ""),
-                signal.get("sl", ""),
-                signal.get("tp1", ""),
-                signal.get("tp2", ""),
+                format_price(signal.get("entry")),
+                format_price(signal.get("sl")),
+                format_price(signal.get("tp1")),
+                format_price(signal.get("tp2")),
                 signal.get("status", "OPEN"),
                 signal.get("entry_time", ""),
             ])
 
         ws_open.clear()
         ws_open.update(
-            range_name="A1",
-            values=open_rows,
-            value_input_option="USER_ENTERED",
+            range_name="A1", values=open_rows, value_input_option="RAW"
         )
         print(f"Google Sheets: Açıq Siqnallar yeniləndi ({len(open_signals)} siqnal).")
     except Exception as e:
         all_ok = False
-        print(f"Google Sheets open-signals sync error: {type(e).__name__}: {e}")
+        print(f"Google Sheets open-signals sync error: {type(e).__name__}: {e!r}")
+        traceback.print_exc()
 
-    # --- HISTORY TAB ---
+    # History worksheet
     try:
         ws_hist = get_or_create_worksheet(
             spreadsheet, "Tarixçə", rows=2000, cols=10
@@ -189,31 +199,21 @@ def sync_to_sheet(open_signals, history):
             "Simvol", "Hadisə", "Qiymət", "Vaxt", "Detallar",
             "Entry", "SL", "TP1", "TP2", "Event ID",
         ]
-
-        # Ensure the header exists and includes the unique event ID column.
         current_header = ws_hist.row_values(1)
         if current_header != headers:
             ws_hist.update(
-                range_name="A1:J1",
-                values=[headers],
-                value_input_option="RAW",
+                range_name="A1:J1", values=[headers], value_input_option="RAW"
             )
 
-        # Existing event IDs are stored in column J.
         existing_ids = set(ws_hist.col_values(10)[1:])
-
         rows_to_append = []
         events_to_mark_synced = []
 
         for event in history:
             event_id = make_event_id(event)
             event["event_id"] = event_id
-
             if event.get("synced"):
                 continue
-
-            # If a previous run appended the row but did not save local state,
-            # the ID check prevents appending it a second time.
             if event_id in existing_ids:
                 events_to_mark_synced.append(event)
                 continue
@@ -221,34 +221,31 @@ def sync_to_sheet(open_signals, history):
             rows_to_append.append([
                 event.get("symbol", ""),
                 event.get("event", ""),
-                event.get("price", "") if event.get("price") is not None else "",
+                format_price(event.get("price")),
                 event.get("time", ""),
                 event.get("details", ""),
-                event.get("entry", ""),
-                event.get("sl", ""),
-                event.get("tp1", ""),
-                event.get("tp2", ""),
+                format_price(event.get("entry")),
+                format_price(event.get("sl")),
+                format_price(event.get("tp1")),
+                format_price(event.get("tp2")),
                 event_id,
             ])
             events_to_mark_synced.append(event)
             existing_ids.add(event_id)
 
         if rows_to_append:
-            ws_hist.append_rows(
-                rows_to_append,
-                value_input_option="USER_ENTERED",
-            )
+            ws_hist.append_rows(rows_to_append, value_input_option="RAW")
             print(f"Google Sheets: Tarixçəyə {len(rows_to_append)} yeni hadisə yazıldı.")
         else:
             print("Google Sheets: Tarixçəyə əlavə ediləcək yeni hadisə yoxdur.")
 
-        # Mark synced only after successful append (or if ID was already present).
         for event in events_to_mark_synced:
             event["synced"] = True
 
     except Exception as e:
         all_ok = False
-        print(f"Google Sheets history sync error: {type(e).__name__}: {e}")
+        print(f"Google Sheets history sync error: {type(e).__name__}: {e!r}")
+        traceback.print_exc()
 
     return all_ok
 
@@ -304,12 +301,11 @@ def fetch_ohlcv(symbol, timeframe):
         if len(bars) < 50:
             return None
         frame = pd.DataFrame(
-            bars,
-            columns=["ts", "open", "high", "low", "close", "volume"],
+            bars, columns=["ts", "open", "high", "low", "close", "volume"]
         )
         return add_indicators(frame)
     except Exception as e:
-        print(f"OHLCV error {symbol} {timeframe}: {e}")
+        print(f"OHLCV error {symbol} {timeframe}: {type(e).__name__}: {e}")
         return None
 
 
@@ -328,7 +324,6 @@ def get_candidates():
                 continue
             if not ticker.get("quoteVolume"):
                 continue
-
             base = symbol.replace("/USDT", "")
             if base in skip_bases or base.endswith(leveraged_suffixes):
                 continue
@@ -336,18 +331,14 @@ def get_candidates():
                 continue
             if ticker.get("percentage", 0) > 15:
                 continue
-
             candidates.append({
                 "symbol": symbol,
                 "volume": ticker["quoteVolume"],
                 "last": ticker.get("last"),
             })
-
-        return sorted(
-            candidates, key=lambda item: item["volume"], reverse=True
-        )[:50]
+        return sorted(candidates, key=lambda item: item["volume"], reverse=True)[:50]
     except Exception as e:
-        print(f"Candidate fetch error: {e}")
+        print(f"Candidate fetch error: {type(e).__name__}: {e}")
         return []
 
 
@@ -358,7 +349,7 @@ def get_btc_trend():
             return True
         return bool(df.iloc[-1]["ema_9"] > df.iloc[-1]["ema_21"])
     except Exception as e:
-        print(f"BTC trend error: {e}")
+        print(f"BTC trend error: {type(e).__name__}: {e}")
         return True
 
 
@@ -369,23 +360,19 @@ def check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull=True):
     l15 = df_15m.iloc[-1]
     l1h = df_1h.iloc[-1]
     l4h = df_4h.iloc[-1]
-
     score = 0
     details = {}
 
     trend_1h = l1h["ema_50"] > l1h["ema_200"]
     trend_4h = l4h["ema_50"] > l4h["ema_200"]
-    point1 = trend_1h and trend_4h
-    score += int(point1)
+    score += int(trend_1h and trend_4h)
     details["trend"] = (
-        f"Trend:1h{'✅' if trend_1h else '❌'} "
-        f"4h{'✅' if trend_4h else '❌'}"
+        f"Trend:1h{'✅' if trend_1h else '❌'} 4h{'✅' if trend_4h else '❌'}"
     )
 
     rsi_ok = 40 < l15["rsi"] < 60
     macd_ok = l15["macd_hist"] > 0
-    point2 = rsi_ok and macd_ok
-    score += int(point2)
+    score += int(rsi_ok and macd_ok)
     details["momentum"] = (
         f"Mom:RSI{l15['rsi']:.0f}{'✅' if rsi_ok else '❌'} "
         f"MACD{'✅' if macd_ok else '❌'}"
@@ -393,8 +380,7 @@ def check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull=True):
 
     bb_squeeze = l15["bb_width"] < 0.07
     bb_position = l15["bb_pos"] < 0.5
-    point3 = bb_squeeze and bb_position
-    score += int(point3)
+    score += int(bb_squeeze and bb_position)
     details["bb"] = (
         f"BB:W{l15['bb_width']:.3f}{'✅' if bb_squeeze else '❌'} "
         f"Pos{l15['bb_pos']:.2f}{'✅' if bb_position else '❌'}"
@@ -402,8 +388,7 @@ def check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull=True):
 
     volume_ok = l15["vol_ratio"] > 1.3
     cvd_ok = l15["cvd"] > 0
-    point4 = volume_ok and cvd_ok
-    score += int(point4)
+    score += int(volume_ok and cvd_ok)
     details["volume"] = (
         f"Vol:{l15['vol_ratio']:.2f}x{'✅' if volume_ok else '❌'} "
         f"CVD{'✅' if cvd_ok else '❌'}"
@@ -423,7 +408,7 @@ def fetch_current_prices(symbols):
             if ticker.get("last")
         }
     except Exception as e:
-        print(f"Current price fetch error: {e}")
+        print(f"Current price fetch error: {type(e).__name__}: {e}")
         return {}
 
 
@@ -432,24 +417,19 @@ def send_telegram(message, parse_mode="Markdown"):
     try:
         response = requests.post(
             f"{API_URL}/sendMessage",
-            json={
-                "chat_id": CHAT_ID,
-                "text": message,
-                "parse_mode": parse_mode,
-            },
+            json={"chat_id": CHAT_ID, "text": message, "parse_mode": parse_mode},
             timeout=15,
         )
         if response.status_code != 200:
             print(f"Telegram HTTP error: {response.status_code} {response.text}")
             return False
-
         result = response.json()
         if not result.get("ok"):
             print(f"Telegram API error: {result}")
             return False
         return True
     except Exception as e:
-        print(f"Telegram send error: {e}")
+        print(f"Telegram send error: {type(e).__name__}: {e}")
         return False
 
 
@@ -461,7 +441,7 @@ def main():
     now_ts = time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    # === 1. Check open signals for TP/SL hits ===
+    # Check open signals for TP/SL hits
     if open_signals:
         symbols = [signal["symbol"] for signal in open_signals]
         prices = fetch_current_prices(symbols)
@@ -470,7 +450,6 @@ def main():
         for signal in open_signals:
             symbol = signal["symbol"]
             current_price = prices.get(symbol)
-
             if current_price is None:
                 still_open.append(signal)
                 continue
@@ -500,59 +479,44 @@ def main():
                 messages = {
                     "TP1": (
                         f"✅ **TP1 VURULDU**: {symbol}\n"
-                        f"Entry: `{entry:.6f}` | TP1: `{tp1:.6f}`\n"
-                        f"Cari: `{current_price:.6f}`"
+                        f"Entry: `{format_price(entry)}` | TP1: `{format_price(tp1)}`\n"
+                        f"Cari: `{format_price(current_price)}`"
                     ),
                     "TP2": (
                         f"🎯 **TP2 VURULDU**: {symbol}\n"
-                        f"Entry: `{entry:.6f}` | TP2: `{tp2:.6f}`\n"
-                        f"Cari: `{current_price:.6f}`"
+                        f"Entry: `{format_price(entry)}` | TP2: `{format_price(tp2)}`\n"
+                        f"Cari: `{format_price(current_price)}`"
                     ),
                     "SL": (
                         f"🛡 **SL VURULDU**: {symbol}\n"
-                        f"Entry: `{entry:.6f}` | SL: `{sl:.6f}`\n"
-                        f"Cari: `{current_price:.6f}`"
+                        f"Entry: `{format_price(entry)}` | SL: `{format_price(sl)}`\n"
+                        f"Cari: `{format_price(current_price)}`"
                     ),
                 }
                 send_telegram(messages[hit])
                 print(f"{hit}: {symbol}")
-
                 history.append({
-                    "symbol": symbol,
-                    "event": hit,
-                    "price": current_price,
-                    "time": now_iso,
-                    "details": f"Entry {entry:.6f} → {hit}",
-                    "entry": entry,
-                    "sl": sl,
-                    "tp1": tp1,
-                    "tp2": tp2,
+                    "symbol": symbol, "event": hit, "price": current_price,
+                    "time": now_iso, "details": f"Entry {format_price(entry)} -> {hit}",
+                    "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2,
                     "synced": False,
                 })
-                # Closed signal is removed from the open list.
                 continue
-
             still_open.append(signal)
 
         open_signals = still_open
 
-    # === 2. Scan for new signals ===
+    # Scan for new signals
     btc_bull = get_btc_trend()
     print(f"₿ BTC trend: {'bullish ✅' if btc_bull else 'bearish ❌'}")
-
     candidates = get_candidates()
     signals_sent = 0
 
     for candidate in candidates:
         symbol = candidate["symbol"]
-
-        if (
-            symbol in cooldowns
-            and now_ts - cooldowns[symbol] < COOLDOWN_HOURS * 3600
-        ):
+        if symbol in cooldowns and now_ts - cooldowns[symbol] < COOLDOWN_HOURS * 3600:
             print(f"  {symbol} skip (cooldown)")
             continue
-
         if any(signal["symbol"] == symbol for signal in open_signals):
             print(f"  {symbol} skip (already open)")
             continue
@@ -560,10 +524,7 @@ def main():
         df_15m = fetch_ohlcv(symbol, "15m")
         df_1h = fetch_ohlcv(symbol, "1h")
         df_4h = fetch_ohlcv(symbol, "4h")
-
-        score, details = check_confluence(
-            symbol, df_15m, df_1h, df_4h, btc_bull
-        )
+        score, details = check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull)
         detail_text = "\n".join(details.values())
 
         print(f"  {symbol} | Score: {score}/5")
@@ -578,50 +539,39 @@ def main():
 
             message = (
                 f"🚀 **SİQNAL**: {symbol} (Score: {score}/5)\n"
-                f"💰 **Entry**: `{entry:.6f}`\n"
-                f"🛡 **SL**: `{sl:.6f}` (-{SL_PCT}%)\n"
-                f"🎯 **TP1**: `{tp1:.6f}` (+3%)\n"
-                f"🎯 **TP2**: `{tp2:.6f}` (+5%)\n\n"
+                f"💰 **Entry**: `{format_price(entry)}`\n"
+                f"🛡 **SL**: `{format_price(sl)}` (-{SL_PCT}%)\n"
+                f"🎯 **TP1**: `{format_price(tp1)}` (+3%)\n"
+                f"🎯 **TP2**: `{format_price(tp2)}` (+5%)\n\n"
                 f"📊 **Detallar:**\n{detail_text}"
             )
 
             if send_telegram(message):
                 signals_sent += 1
                 cooldowns[symbol] = now_ts
-
                 open_signals.append({
-                    "symbol": symbol,
-                    "entry": entry,
-                    "sl": sl,
-                    "tp1": tp1,
-                    "tp2": tp2,
-                    "status": "OPEN",
+                    "symbol": symbol, "entry": entry, "sl": sl,
+                    "tp1": tp1, "tp2": tp2, "status": "OPEN",
                     "entry_time": now_iso,
                 })
-
                 history.append({
-                    "symbol": symbol,
-                    "event": "SİQNAL",
-                    "price": entry,
+                    "symbol": symbol, "event": "SİQNAL", "price": entry,
                     "time": now_iso,
                     "details": (
-                        f"SL {sl:.6f}, TP1 {tp1:.6f}, TP2 {tp2:.6f}"
+                        f"SL {format_price(sl)}, TP1 {format_price(tp1)}, "
+                        f"TP2 {format_price(tp2)}"
                     ),
-                    "entry": entry,
-                    "sl": sl,
-                    "tp1": tp1,
-                    "tp2": tp2,
+                    "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2,
                     "synced": False,
                 })
                 print(f"✅ Telegram-a göndərildi: {symbol}")
 
-    # Sync first, then save state so successful 'synced' flags persist.
+    # Sync before saving so successful synced flags are persisted.
     sheet_ok = sync_to_sheet(open_signals, history)
     save_state(cooldowns, open_signals, history)
 
     print(
-        f"🏁 Bitdi. {signals_sent} yeni siqnal. "
-        f"Açıq: {len(open_signals)}. "
+        f"🏁 Bitdi. {signals_sent} yeni siqnal. Açıq: {len(open_signals)}. "
         f"Google Sheets: {'OK' if sheet_ok else 'problem/yoxlanmalıdır'}"
     )
 
