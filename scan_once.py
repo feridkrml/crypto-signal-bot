@@ -1,95 +1,86 @@
-#!/usr/bin/env python3
-"""
-Crypto Signal Bot
-- Scans OKX spot markets
-- Sends new signals and TP/SL updates to Telegram
-- Syncs open signals and event history to Google Sheets
 
-Required environment variables:
-  TELEGRAM_TOKEN
-  CHAT_ID
-  GOOGLE_SERVICE_ACCOUNT_JSON
-  GOOGLE_SHEET_ID
-"""
+    for candidate in candidates:
+        symbol = candidate["symbol"]
 
-import ccxt
-import pandas as pd
-import numpy as np
-import json
-import requests
-import os
-import warnings
-import time
-import hashlib
-from datetime import datetime, timezone
+        if (
+            symbol in cooldowns
+            and now_ts - cooldowns[symbol] < COOLDOWN_HOURS * 3600
+        ):
+            print(f"  {symbol} skip (cooldown)")
+            continue
 
-warnings.filterwarnings("ignore")
+        if any(signal["symbol"] == symbol for signal in open_signals):
+            print(f"  {symbol} skip (already open)")
+            continue
 
-# ========== CONFIG ==========
-API_TOKEN = os.getenv("TELEGRAM_TOKEN")
-CHAT_ID = os.getenv("CHAT_ID")
-API_URL = f"https://api.telegram.org/bot{API_TOKEN}" if API_TOKEN else None
+        df_15m = fetch_ohlcv(symbol, "15m")
+        df_1h = fetch_ohlcv(symbol, "1h")
+        df_4h = fetch_ohlcv(symbol, "4h")
 
-COOLDOWN_FILE = "last_sent.json"
-COOLDOWN_HOURS = 2
-SL_PCT = 2
-
-# Google Sheets
-GOOGLE_CREDS_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
-GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID")
-
-if not API_TOKEN or not CHAT_ID:
-    raise ValueError("TELEGRAM_TOKEN və CHAT_ID GitHub Secrets-də olmalıdır")
-
-exchange = ccxt.okx({
-    "enableRateLimit": True,
-    "options": {"defaultType": "spot"},
-})
-
-
-# ========== STATE ==========
-def load_state():
-    if os.path.exists(COOLDOWN_FILE):
-        try:
-            with open(COOLDOWN_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return (
-                data.get("cooldowns", {}),
-                data.get("signals", []),
-                data.get("history", []),
-            )
-        except Exception as e:
-            print(f"State load error: {e}")
-    return {}, [], []
-
-
-def save_state(cooldowns, open_signals, history):
-    """Persist state after the Sheets sync attempt, so synced flags are retained."""
-    try:
-        with open(COOLDOWN_FILE, "w", encoding="utf-8") as f:
-            json.dump(
-                {
-                    "cooldowns": cooldowns,
-                    "signals": open_signals,
-                    "history": history,
-                },
-                f,
-                ensure_ascii=False,
-                indent=2,
-            )
-    except Exception as e:
-        print(f"State save error: {e}")
-
-
-# ========== GOOGLE SHEETS ==========
-def get_gsheet():
-    if not GOOGLE_CREDS_JSON or not GOOGLE_SHEET_ID:
-        print(
-            "Google Sheets bağlı deyil: "
-            "GOOGLE_SERVICE_ACCOUNT_JSON və/və ya GOOGLE_SHEET_ID Secret-i çatışmır."
+        score, details = check_confluence(
+            symbol, df_15m, df_1h, df_4h, btc_bull
         )
-        return None
+        detail_text = "\n".join(details.values())
 
-    try:
-        import gspread
-        from google.oauth2.service_account import Credentials
+        print(f"  {symbol} | Score: {score}/5")
+        for line in details.values():
+            print(f"      {line}")
+
+        if score >= 3:
+            entry = float(df_15m.iloc[-1]["close"])
+            sl = entry * (1 - SL_PCT / 100)
+            tp1 = entry * 1.03
+            tp2 = entry * 1.05
+
+            message = (
+                f"🚀 **SİQNAL**: {symbol} (Score: {score}/5)\n"
+                f"💰 **Entry**: `{entry:.6f}`\n"
+                f"🛡 **SL**: `{sl:.6f}` (-{SL_PCT}%)\n"
+                f"🎯 **TP1**: `{tp1:.6f}` (+3%)\n"
+                f"🎯 **TP2**: `{tp2:.6f}` (+5%)\n\n"
+                f"📊 **Detallar:**\n{detail_text}"
+            )
+
+            if send_telegram(message):
+                signals_sent += 1
+                cooldowns[symbol] = now_ts
+
+                open_signals.append({
+                    "symbol": symbol,
+                    "entry": entry,
+                    "sl": sl,
+                    "tp1": tp1,
+                    "tp2": tp2,
+                    "status": "OPEN",
+                    "entry_time": now_iso,
+                })
+
+                history.append({
+                    "symbol": symbol,
+                    "event": "SİQNAL",
+                    "price": entry,
+                    "time": now_iso,
+                    "details": (
+                        f"SL {sl:.6f}, TP1 {tp1:.6f}, TP2 {tp2:.6f}"
+                    ),
+                    "entry": entry,
+                    "sl": sl,
+                    "tp1": tp1,
+                    "tp2": tp2,
+                    "synced": False,
+                })
+                print(f"✅ Telegram-a göndərildi: {symbol}")
+
+    # Sync first, then save state so successful 'synced' flags persist.
+    sheet_ok = sync_to_sheet(open_signals, history)
+    save_state(cooldowns, open_signals, history)
+
+    print(
+        f"🏁 Bitdi. {signals_sent} yeni siqnal. "
+        f"Açıq: {len(open_signals)}. "
+        f"Google Sheets: {'OK' if sheet_ok else 'problem/yoxlanmalıdır'}"
+    )
+
+
+if __name__ == "__main__":
+    main()
