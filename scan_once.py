@@ -88,7 +88,14 @@ def get_candidates():
         return sorted(cand, key=lambda x: x['volume'], reverse=True)[:30]
     except: return []
 
-def check_confluence(symbol, df_15m, df_1h, df_4h):
+def get_btc_trend():
+    try:
+        df = fetch_ohlcv('BTC/USDT', '15m')
+        if df is None: return True
+        return df.iloc[-1]['ema_9'] > df.iloc[-1]['ema_21']
+    except: return True
+
+def check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull=True):
     if not all([df_15m is not None, df_1h is not None, df_4h is not None]): return 0, {}
     l15, l1h, l4h = df_15m.iloc[-1], df_1h.iloc[-1], df_4h.iloc[-1]
     score, details = 0, {}
@@ -112,12 +119,18 @@ def check_confluence(symbol, df_15m, df_1h, df_4h):
     cvd_ok = l15['cvd'] > 0
     p4 = vol_ok and cvd_ok; score += p4
     details['volume'] = f"Vol:{l15['vol_ratio']:.2f}x{'✅' if vol_ok else '❌'} CVD{'✅' if cvd_ok else '❌'}"
+    # 5 BTC
+    p5 = btc_bull; score += p5
+    details['btc'] = f"BTC:{'✅' if btc_bull else '❌'}"
     return score, details
 
 def main():
     print(f"🔍 Scan: {datetime.now(timezone.utc).isoformat()}")
     cooldowns = load_cooldowns()
     now_ts = time.time()
+
+    btc_bull = get_btc_trend()
+    print(f"₿ BTC trend: {'bullish ✅' if btc_bull else 'bearish ❌'}")
 
     candidates = get_candidates()
     signals_sent = 0
@@ -132,7 +145,7 @@ def main():
                 continue
 
         df_15m, df_1h, df_4h = fetch_ohlcv(sym, '15m'), fetch_ohlcv(sym, '1h'), fetch_ohlcv(sym, '4h')
-        score, details = check_confluence(sym, df_15m, df_1h, df_4h)
+        score, details = check_confluence(sym, df_15m, df_1h, df_4h, btc_bull)
         d = " | ".join(details.values())
         print(f"  {sym} | Score: {score}/5 | {d}")
 
