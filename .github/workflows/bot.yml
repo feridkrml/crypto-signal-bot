@@ -1,1 +1,42 @@
+name: Crypto Signal Bot
 
+on:
+  schedule:
+    - cron: '*/5 * * * *'  # Hər 5 dəqiqə
+  workflow_dispatch:
+
+jobs:
+  scan-and-signal:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Restore Cooldown Data
+        uses: actions/cache/restore@v4
+        with:
+          path: last_sent.json
+          key: cooldown-${{ github.run_id }}
+          restore-keys: |
+            cooldown-
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run signal scanner
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+        run: python scan_once.py
+
+      - name: Save Cooldown Data
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: last_sent.json
+          key: cooldown-${{ github.run_id }}
