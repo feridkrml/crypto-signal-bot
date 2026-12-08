@@ -93,7 +93,7 @@ def get_candidates():
             if base.endswith(leveraged_suffixes): continue
             if t['quoteVolume'] < 2_000_000 or t.get('percentage', 0) > 15: continue
             cand.append({'symbol': sym, 'volume': t['quoteVolume'], 'last': t['last']})
-        return sorted(cand, key=lambda x: x['volume'], reverse=True)[:30]
+        return sorted(cand, key=lambda x: x['volume'], reverse=True)[:50]
     except: return []
 
 def get_btc_trend():
@@ -231,8 +231,10 @@ def main():
 
         df_15m, df_1h, df_4h = fetch_ohlcv(sym, '15m'), fetch_ohlcv(sym, '1h'), fetch_ohlcv(sym, '4h')
         score, details = check_confluence(sym, df_15m, df_1h, df_4h, btc_bull)
-        d = " | ".join(details.values())
-        print(f"  {sym} | Score: {score}/5 | {d}")
+        d = "\n".join(details.values())
+        print(f"  {sym} | Score: {score}/5")
+        for line in details.values():
+            print(f"      {line}")
 
         if score >= 3:
             entry = df_15m.iloc[-1]['close']
