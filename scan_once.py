@@ -83,8 +83,14 @@ def get_candidates():
     try:
         tickers = exchange.fetch_tickers()
         cand = []
+        # Çıxarılacaq: stabil münəzikə, alt, kredi/veledi tokenləri
+        skip_bases = {'USDC', 'USDT', 'USD', 'USDD', 'USDP', 'FDUSD', 'TUSD', 'PYUSD', 'EUR', 'GBP', 'TRY', 'XAUT'}
+        leveraged_suffixes = ('3L', '3S', '5L', '5S', 'BULL', 'BEAR', 'HEDGE')
         for sym, t in tickers.items():
             if not sym.endswith('/USDT') or sym == 'BTC/USDT' or not t.get('quoteVolume'): continue
+            base = sym.replace('/USDT', '')
+            if base in skip_bases: continue
+            if base.endswith(leveraged_suffixes): continue
             if t['quoteVolume'] < 2_000_000 or t.get('percentage', 0) > 15: continue
             cand.append({'symbol': sym, 'volume': t['quoteVolume'], 'last': t['last']})
         return sorted(cand, key=lambda x: x['volume'], reverse=True)[:30]
