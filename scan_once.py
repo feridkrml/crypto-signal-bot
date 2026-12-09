@@ -383,10 +383,10 @@ def sync_to_sheet(open_signals, history):
         for signal in open_signals:
             open_rows.append([
                 signal.get("signal_id", ""), signal.get("symbol", ""),
-                format_price(signal.get("entry")), signal.get("entry_time", ""),
+                format_price(signal.get("entry")), format_baku_time(signal.get("entry_time")),
                 format_price(signal.get("sl")), format_price(signal.get("tp1")),
                 format_price(signal.get("tp2")), signal.get("status", "OPEN"),
-                signal.get("tp1_time", ""),
+                format_baku_time(signal.get("tp1_time")),
             ])
         ws_open.clear()
         ws_open.update(range_name="A1", values=open_rows, value_input_option="RAW")
@@ -411,12 +411,12 @@ def sync_to_sheet(open_signals, history):
         for item in build_history_rows(open_signals, history):
             rows.append([
                 item.get("id", ""), item.get("symbol", ""),
-                format_price(item.get("entry")), item.get("signal_time", ""),
-                format_price(item.get("sl")), item.get("sl_time", ""),
-                format_price(item.get("tp1")), item.get("tp1_time", ""),
-                format_price(item.get("tp2")), item.get("tp2_time", ""),
+                format_price(item.get("entry")), format_baku_time(item.get("signal_time")),
+                format_price(item.get("sl")), format_baku_time(item.get("sl_time")),
+                format_price(item.get("tp1")), format_baku_time(item.get("tp1_time")),
+                format_price(item.get("tp2")), format_baku_time(item.get("tp2_time")),
                 item.get("status", ""), item.get("last_event", ""),
-                format_price(item.get("last_price")), item.get("last_time", ""),
+                format_price(item.get("last_price")), format_baku_time(item.get("last_time")),
                 item.get("details", ""),
             ])
         if hasattr(ws_hist, "resize"):
