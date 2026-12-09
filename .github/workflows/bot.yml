@@ -2,14 +2,19 @@ name: Crypto Signal Bot
 
 on:
   schedule:
-    - cron: '3-58/5 * * * *'  # Hər saatın 02, 07, 12... dəqiqələrində
+    - cron: '*/5 * * * *'  # Hər 5 dəqiqədən bir
   workflow_dispatch:
+
+concurrency:
+  group: crypto-signal-bot
+  cancel-in-progress: false
 
 jobs:
   scan-and-signal:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repo
