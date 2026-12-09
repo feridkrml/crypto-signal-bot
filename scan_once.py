@@ -24,11 +24,26 @@ import hashlib
 import traceback
 import math
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 warnings.filterwarnings("ignore")
 
 TELEGRAM_OFFSET = 0
 LAST_SCAN_AT = ""
+BAKU_TZ = ZoneInfo("Asia/Baku")
+
+
+def format_baku_time(value):
+    """Render UTC/ISO timestamps in Azerbaijan local time; keep stored values UTC."""
+    if not value:
+        return "Məlumat yoxdur"
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(BAKU_TZ).strftime("%d.%m.%Y %H:%M:%S")
+    except (TypeError, ValueError, OverflowError):
+        return str(value)
 
 # ========== CONFIG ==========
 API_TOKEN = os.getenv("TELEGRAM_TOKEN")
@@ -726,7 +741,8 @@ def format_history(history, limit=10):
         name = str(event.get("event", "" )).upper()
         lines.append(
             f"\n{labels.get(name, name)} — *{event.get('symbol','?')}* "
-            f"| `{format_price(event.get('price'))}`"
+            f"| `{format_price(event.get('price'))}` "
+            f"| {format_baku_time(event.get('time'))}"
         )
     return "".join(lines)
 
@@ -771,7 +787,7 @@ def process_telegram_commands(open_signals, history):
                 last = LAST_SCAN_AT or "Məlumat yoxdur"
                 reply = (
                     "🟢 *Bot statusu*\n"
-                    f"Son skan: `{last}`\n"
+                    f"Son skan: `{format_baku_time(last)}`\n"
                     f"Açıq siqnallar: *{len(open_signals)}*\n"
                     "Bazar: OKX Spot | Skan intervalı: təxminən 5 dəqiqə"
                 )
@@ -793,7 +809,7 @@ def process_telegram_commands(open_signals, history):
 # ========== MAIN ==========
 def main():
     global LAST_SCAN_AT
-    print(f"🔍 Scan: {datetime.now(timezone.utc).isoformat()}")
+    print(f"🔍 Scan: {format_baku_time(datetime.now(timezone.utc).isoformat())} (Bakı)")
 
     cooldowns, open_signals, history = load_state()
     migrate_signal_ids(open_signals, history)
@@ -835,7 +851,7 @@ def main():
                     send_telegram(
                         f"🛡 *SL VURULDU*: {symbol}\n"
                         f"Entry: `{format_price(entry)}` | SL: `{format_price(sl)}`\n"
-                        f"1m minimum: `{format_price(candle_low)}`\nVaxt: `{candle_time}`"
+                        f"1m minimum: `{format_price(candle_low)}`\nVaxt: `{format_baku_time(candle_time)}`"
                     )
                     status = "SL"
                     break
@@ -847,7 +863,7 @@ def main():
                     send_telegram(
                         f"✅ *TP1 VURULDU*: {symbol}\n"
                         f"Entry: `{format_price(entry)}` | TP1: `{format_price(tp1)}`\n"
-                        f"1m maksimum: `{format_price(candle_high)}`\nVaxt: `{candle_time}`"
+                        f"1m maksimum: `{format_price(candle_high)}`\nVaxt: `{format_baku_time(candle_time)}`"
                     )
                     status = "TP1"
 
@@ -858,7 +874,7 @@ def main():
                     send_telegram(
                         f"🎯 *TP2 VURULDU*: {symbol}\n"
                         f"Entry: `{format_price(entry)}` | TP2: `{format_price(tp2)}`\n"
-                        f"1m maksimum: `{format_price(candle_high)}`\nVaxt: `{candle_time}`"
+                        f"1m maksimum: `{format_price(candle_high)}`\nVaxt: `{format_baku_time(candle_time)}`"
                     )
                     status = "TP2"
                     break
