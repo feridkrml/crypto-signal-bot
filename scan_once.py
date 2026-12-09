@@ -27,6 +27,9 @@ from datetime import datetime, timezone
 
 warnings.filterwarnings("ignore")
 
+TELEGRAM_OFFSET = 0
+LAST_SCAN_AT = ""
+
 # ========== CONFIG ==========
 API_TOKEN = os.getenv("TELEGRAM_TOKEN")
 CHAT_ID = os.getenv("CHAT_ID")
@@ -67,10 +70,13 @@ def format_price(value):
 
 # ========== STATE ==========
 def load_state():
+    global TELEGRAM_OFFSET, LAST_SCAN_AT
     if os.path.exists(COOLDOWN_FILE):
         try:
             with open(COOLDOWN_FILE, "r", encoding="utf-8") as f:
                 data = json.load(f)
+            TELEGRAM_OFFSET = int(data.get("telegram_offset", 0) or 0)
+            LAST_SCAN_AT = str(data.get("last_scan_at", "") or "")
             return (
                 data.get("cooldowns", {}),
                 data.get("signals", []),
@@ -86,7 +92,13 @@ def save_state(cooldowns, open_signals, history):
     try:
         with open(COOLDOWN_FILE, "w", encoding="utf-8") as f:
             json.dump(
-                {"cooldowns": cooldowns, "signals": open_signals, "history": history},
+                {
+                    "cooldowns": cooldowns,
+                    "signals": open_signals,
+                    "history": history,
+                    "telegram_offset": TELEGRAM_OFFSET,
+                    "last_scan_at": LAST_SCAN_AT,
+                },
                 f, ensure_ascii=False, indent=2,
             )
     except Exception as e:
@@ -558,13 +570,50 @@ def fetch_current_prices(symbols):
     try:
         tickers = exchange.fetch_tickers(symbols)
         return {
-            symbol: ticker["last"]
+            symbol: float(ticker["last"])
             for symbol, ticker in tickers.items()
-            if ticker.get("last")
+            if ticker.get("last") is not None
         }
     except Exception as e:
         print(f"Current price fetch error: {type(e).__name__}: {e}")
         return {}
+
+
+def parse_iso_ms(value):
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp() * 1000)
+    except Exception:
+        return None
+
+
+def fetch_signal_candles(signal, now_ms):
+    """Fetch closed 1m candles since the last successful check.
+
+    On the first run after this upgrade, backfill starts at the signal entry time.
+    The exchange returns at most 100 candles per request; subsequent workflow runs
+    continue from the last examined candle until the backlog is cleared.
+    """
+    symbol = signal["symbol"]
+    since = signal.get("last_checked_ms")
+    if since is None:
+        since = parse_iso_ms(signal.get("entry_time"))
+        if since is None:
+            since = now_ms - 90 * 60 * 1000
+        since = int(since)
+
+    try:
+        bars = exchange.fetch_ohlcv(
+            symbol, timeframe="1m", since=int(since), limit=100
+        )
+        # Exclude the currently forming candle; evaluate only completed minutes.
+        closed = [bar for bar in bars if int(bar[0]) + 60_000 <= now_ms]
+        return closed
+    except Exception as e:
+        print(f"Signal candle fetch error {symbol}: {type(e).__name__}: {e}")
+        return None
 
 
 # ========== TELEGRAM ==========
@@ -588,8 +637,147 @@ def send_telegram(message, parse_mode="Markdown"):
         return False
 
 
+# ========== TELEGRAM COMMANDS ==========
+def telegram_api(method, payload=None, timeout=15):
+    try:
+        response = requests.post(
+            f"{API_URL}/{method}", json=payload or {}, timeout=timeout
+        )
+        response.raise_for_status()
+        data = response.json()
+        if not data.get("ok"):
+            print(f"Telegram {method} API error: {data}")
+            return None
+        return data.get("result")
+    except Exception as e:
+        print(f"Telegram {method} error: {type(e).__name__}: {e}")
+        return None
+
+
+def command_help_text():
+    return (
+        "🤖 *Crypto Signal Bot komandaları*\n\n"
+        "/scan – skanı başladır\n"
+        "/stats – ümumi TP/SL statistikası\n"
+        "/status – botun son işləmə vaxtı və aktiv siqnallar\n"
+        "/open – açıq siqnallar\n"
+        "/history – son nəticələr\n"
+        "/help – komandaların siyahısı\n\n"
+        "Komandalar növbəti GitHub Actions işə düşəndə yoxlanılır."
+    )
+
+
+def format_open_signals(open_signals):
+    if not open_signals:
+        return "Hazırda açıq siqnal yoxdur."
+    lines = ["📂 *Açıq siqnallar*"]
+    for sig in open_signals[:20]:
+        lines.append(
+            f"\n*{sig.get('symbol','?')}* — {sig.get('status','OPEN')}\n"
+            f"Entry: `{format_price(sig.get('entry'))}` | "
+            f"SL: `{format_price(sig.get('sl'))}`\n"
+            f"TP1: `{format_price(sig.get('tp1'))}` | "
+            f"TP2: `{format_price(sig.get('tp2'))}`"
+        )
+    if len(open_signals) > 20:
+        lines.append(f"\n... və daha {len(open_signals)-20} siqnal")
+    return "".join(lines)
+
+
+def format_stats(history, open_signals):
+    counts = {"SİQNAL": 0, "TP1": 0, "TP2": 0, "SL": 0}
+    for event in history:
+        name = str(event.get("event", "")).upper()
+        if name in counts:
+            counts[name] += 1
+    resolved = counts["TP2"] + counts["SL"]
+    win_rate = (counts["TP2"] / resolved * 100) if resolved else None
+    rate_text = f"{win_rate:.1f}%" if win_rate is not None else "Hələ kifayət qədər nəticə yoxdur"
+    return (
+        "📊 *Bot statistikası*\n\n"
+        f"Yaradılmış siqnallar: *{counts['SİQNAL']}*\n"
+        f"TP1: *{counts['TP1']}*\nTP2: *{counts['TP2']}*\n"
+        f"SL: *{counts['SL']}*\n"
+        f"Aktiv siqnallar: *{len(open_signals)}*\n"
+        f"TP2/SL nəticələri üzrə TP2 faizi: *{rate_text}*"
+    )
+
+
+def format_history(history, limit=10):
+    if not history:
+        return "Tarixçədə hələ hadisə yoxdur."
+    labels = {"SİQNAL": "🚀 Siqnal", "TP1": "✅ TP1", "TP2": "🎯 TP2", "SL": "🛡 SL"}
+    lines = ["🧾 *Son hadisələr*"]
+    for event in history[-limit:][::-1]:
+        name = str(event.get("event", "" )).upper()
+        lines.append(
+            f"\n{labels.get(name, name)} — *{event.get('symbol','?')}* "
+            f"| `{format_price(event.get('price'))}`"
+        )
+    return "".join(lines)
+
+
+def process_telegram_commands(open_signals, history):
+    """Poll Telegram updates once per scheduled run and accept only configured chat."""
+    global TELEGRAM_OFFSET
+    updates = telegram_api(
+        "getUpdates",
+        {"offset": TELEGRAM_OFFSET + 1, "timeout": 0, "allowed_updates": ["message"]},
+    )
+    if not isinstance(updates, list):
+        return
+
+    for update in updates:
+        try:
+            TELEGRAM_OFFSET = max(TELEGRAM_OFFSET, int(update.get("update_id", 0)))
+            message = update.get("message") or {}
+            chat = message.get("chat") or {}
+            if str(chat.get("id", "")) != str(CHAT_ID):
+                continue
+            text = str(message.get("text", "")).strip()
+            if not text.startswith("/"):
+                continue
+            command = text.split()[0].split("@", 1)[0].lower()
+
+            if command == "/start":
+                telegram_api("setMyCommands", {"commands": [
+                    {"command": "scan", "description": "Bazar skanını başladır"},
+                    {"command": "stats", "description": "TP/SL statistikası"},
+                    {"command": "status", "description": "Botun vəziyyəti"},
+                    {"command": "open", "description": "Açıq siqnallar"},
+                    {"command": "history", "description": "Son hadisələr"},
+                    {"command": "help", "description": "Komandaların siyahısı"},
+                ]})
+                reply = command_help_text()
+            elif command == "/help":
+                reply = command_help_text()
+            elif command == "/scan":
+                reply = "🔎 Komanda qəbul edildi. Bu workflow işə düşən kimi bazar skanı aparılır."
+            elif command == "/status":
+                last = LAST_SCAN_AT or "Məlumat yoxdur"
+                reply = (
+                    "🟢 *Bot statusu*\n"
+                    f"Son skan: `{last}`\n"
+                    f"Açıq siqnallar: *{len(open_signals)}*\n"
+                    "Bazar: OKX Spot | Skan intervalı: təxminən 5 dəqiqə"
+                )
+            elif command == "/open":
+                reply = format_open_signals(open_signals)
+            elif command == "/stats":
+                reply = format_stats(history, open_signals)
+            elif command == "/history":
+                reply = format_history(history)
+            else:
+                reply = "Komanda tanınmadı. /help yaz."
+            send_telegram(reply)
+        except Exception as e:
+            print(f"Telegram command processing error: {type(e).__name__}: {e}")
+
+
+
 # ========== MAIN ==========
 def main():
+    global LAST_SCAN_AT
     print(f"🔍 Scan: {datetime.now(timezone.utc).isoformat()}")
 
     cooldowns, open_signals, history = load_state()
@@ -597,71 +785,76 @@ def main():
     now_ts = time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    # Check all active signals. TP1 is a milestone, not a closing event.
-    if open_signals:
-        symbols = [signal["symbol"] for signal in open_signals]
-        prices = fetch_current_prices(symbols)
-        still_open = []
+    # Telegram commands are handled on each scheduled run.
+    process_telegram_commands(open_signals, history)
 
+    # Check active signals using completed 1-minute candle high/low values.
+    if open_signals:
+        still_open = []
+        now_ms = int(time.time() * 1000)
         for signal in open_signals:
             symbol = signal["symbol"]
-            current_price = prices.get(symbol)
-            if current_price is None:
-                still_open.append(signal)
-                continue
-
             signal.setdefault("signal_id", make_signal_id(signal))
             entry = float(signal["entry"])
             sl = float(signal["sl"])
             tp1 = float(signal["tp1"])
             tp2 = float(signal["tp2"])
             status = signal.get("status", "OPEN")
-            closed = False
+            candles = fetch_signal_candles(signal, now_ms)
 
-            def record_hit(hit_name, target_price):
-                message = {
-                    "TP1": (
-                        f"✅ **TP1 VURULDU**: {symbol}\n"
-                        f"Entry: `{format_price(entry)}` | TP1: `{format_price(tp1)}`\n"
-                        f"Cari: `{format_price(current_price)}`"
-                    ),
-                    "TP2": (
-                        f"🎯 **TP2 VURULDU**: {symbol}\n"
-                        f"Entry: `{format_price(entry)}` | TP2: `{format_price(tp2)}`\n"
-                        f"Cari: `{format_price(current_price)}`"
-                    ),
-                    "SL": (
-                        f"🛡 **SL VURULDU**: {symbol}\n"
+            if candles is None:
+                still_open.append(signal)
+                continue
+
+            for candle in candles:
+                candle_ts, candle_open, candle_high, candle_low, candle_close, _ = candle
+                candle_time = datetime.fromtimestamp(candle_ts / 1000, tz=timezone.utc).isoformat()
+
+                # If both sides were touched inside one 1m candle, order is unknowable.
+                # Use SL-first as the conservative assumption and record the ambiguity.
+                if float(candle_low) <= sl:
+                    add_signal_event(
+                        history, signal, "SL", sl, candle_time,
+                        "1m şamında SL toxunub; TP ilə eyni şamda toxunma varsa SL konservativ üstün tutulub."
+                    )
+                    signal["status"] = "SL"
+                    signal["sl_time"] = candle_time
+                    send_telegram(
+                        f"🛡 *SL VURULDU*: {symbol}\n"
                         f"Entry: `{format_price(entry)}` | SL: `{format_price(sl)}`\n"
-                        f"Cari: `{format_price(current_price)}`"
-                    ),
-                }[hit_name]
-                send_telegram(message)
-                add_signal_event(
-                    history, signal, hit_name, current_price, now_iso,
-                    f"Entry {format_price(entry)} -> {hit_name}"
-                )
-                signal[hit_name.lower() + "_time"] = now_iso
-                print(f"{hit_name}: {symbol}")
+                        f"1m minimum: `{format_price(candle_low)}`\nVaxt: `{candle_time}`"
+                    )
+                    status = "SL"
+                    break
 
-            if current_price <= sl:
-                record_hit("SL", sl)
-                signal["status"] = "SL"
-                closed = True
-            elif status == "OPEN" and current_price >= tp1:
-                # Record TP1 first even if a fast move has already crossed TP2.
-                record_hit("TP1", tp1)
-                signal["status"] = "TP1"
-                if current_price >= tp2:
-                    record_hit("TP2", tp2)
+                if status == "OPEN" and float(candle_high) >= tp1:
+                    add_signal_event(history, signal, "TP1", tp1, candle_time)
+                    signal["status"] = "TP1"
+                    signal["tp1_time"] = candle_time
+                    send_telegram(
+                        f"✅ *TP1 VURULDU*: {symbol}\n"
+                        f"Entry: `{format_price(entry)}` | TP1: `{format_price(tp1)}`\n"
+                        f"1m maksimum: `{format_price(candle_high)}`\nVaxt: `{candle_time}`"
+                    )
+                    status = "TP1"
+
+                if status == "TP1" and float(candle_high) >= tp2:
+                    add_signal_event(history, signal, "TP2", tp2, candle_time)
                     signal["status"] = "TP2"
-                    closed = True
-            elif status == "TP1" and current_price >= tp2:
-                record_hit("TP2", tp2)
-                signal["status"] = "TP2"
-                closed = True
+                    signal["tp2_time"] = candle_time
+                    send_telegram(
+                        f"🎯 *TP2 VURULDU*: {symbol}\n"
+                        f"Entry: `{format_price(entry)}` | TP2: `{format_price(tp2)}`\n"
+                        f"1m maksimum: `{format_price(candle_high)}`\nVaxt: `{candle_time}`"
+                    )
+                    status = "TP2"
+                    break
 
-            if not closed:
+            if candles:
+                # Advance only through the last completed candle successfully examined.
+                signal["last_checked_ms"] = int(candles[-1][0]) + 60_000
+
+            if signal.get("status") not in ("SL", "TP2"):
                 still_open.append(signal)
 
         open_signals = still_open
@@ -728,7 +921,8 @@ def main():
                 })
                 print(f"✅ Telegram-a göndərildi: {symbol}")
 
-    # Sync the complete history, then persist any migrated IDs.
+    # Record the completed run, sync Sheets, then persist state and Telegram offset.
+    LAST_SCAN_AT = datetime.now(timezone.utc).isoformat()
     sheet_ok = sync_to_sheet(open_signals, history)
     save_state(cooldowns, open_signals, history)
 
