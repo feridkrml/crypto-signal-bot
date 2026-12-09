@@ -24,11 +24,13 @@ import hashlib
 import traceback
 import math
 from datetime import datetime, timezone
+from zoneinfo import ZoneInfo
 
 warnings.filterwarnings("ignore")
 
 TELEGRAM_OFFSET = 0
 LAST_SCAN_AT = ""
+BAKU_TZ = ZoneInfo("Asia/Baku")
 
 # ========== CONFIG ==========
 API_TOKEN = os.getenv("TELEGRAM_TOKEN")
@@ -65,6 +67,20 @@ def format_price(value):
         decimals = max(6, min(18, int(-math.floor(math.log10(abs(number)))) + 6))
         return f"{number:.{decimals}f}".rstrip("0").rstrip(".")
     except (TypeError, ValueError, OverflowError):
+        return str(value)
+
+
+def format_baku_time(value):
+    """Convert stored UTC/ISO timestamps to readable Baku local time."""
+    if value in (None, ""):
+        return ""
+    try:
+        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(BAKU_TZ).strftime("%d.%m.%Y %H:%M:%S")
+    except (TypeError, ValueError, OverflowError):
+        # Leave unrecognized legacy values unchanged rather than corrupting them.
         return str(value)
 
 
@@ -368,10 +384,10 @@ def sync_to_sheet(open_signals, history):
         for signal in open_signals:
             open_rows.append([
                 signal.get("signal_id", ""), signal.get("symbol", ""),
-                format_price(signal.get("entry")), signal.get("entry_time", ""),
+                format_price(signal.get("entry")), format_baku_time(signal.get("entry_time", "")),
                 format_price(signal.get("sl")), format_price(signal.get("tp1")),
                 format_price(signal.get("tp2")), signal.get("status", "OPEN"),
-                signal.get("tp1_time", ""),
+                format_baku_time(signal.get("tp1_time", "")),
             ])
         ws_open.clear()
         ws_open.update(range_name="A1", values=open_rows, value_input_option="RAW")
@@ -396,12 +412,12 @@ def sync_to_sheet(open_signals, history):
         for item in build_history_rows(open_signals, history):
             rows.append([
                 item.get("id", ""), item.get("symbol", ""),
-                format_price(item.get("entry")), item.get("signal_time", ""),
-                format_price(item.get("sl")), item.get("sl_time", ""),
-                format_price(item.get("tp1")), item.get("tp1_time", ""),
-                format_price(item.get("tp2")), item.get("tp2_time", ""),
+                format_price(item.get("entry")), format_baku_time(item.get("signal_time", "")),
+                format_price(item.get("sl")), format_baku_time(item.get("sl_time", "")),
+                format_price(item.get("tp1")), format_baku_time(item.get("tp1_time", "")),
+                format_price(item.get("tp2")), format_baku_time(item.get("tp2_time", "")),
                 item.get("status", ""), item.get("last_event", ""),
-                format_price(item.get("last_price")), item.get("last_time", ""),
+                format_price(item.get("last_price")), format_baku_time(item.get("last_time", "")),
                 item.get("details", ""),
             ])
         if hasattr(ws_hist, "resize"):
@@ -677,7 +693,8 @@ def format_open_signals(open_signals):
             f"Entry: `{format_price(sig.get('entry'))}` | "
             f"SL: `{format_price(sig.get('sl'))}`\n"
             f"TP1: `{format_price(sig.get('tp1'))}` | "
-            f"TP2: `{format_price(sig.get('tp2'))}`"
+            f"TP2: `{format_price(sig.get('tp2'))}`\n"
+            f"Siqnal vaxtı: `{format_baku_time(sig.get('entry_time'))}`"
         )
     if len(open_signals) > 20:
         lines.append(f"\n... və daha {len(open_signals)-20} siqnal")
@@ -712,7 +729,8 @@ def format_history(history, limit=10):
         name = str(event.get("event", "" )).upper()
         lines.append(
             f"\n{labels.get(name, name)} — *{event.get('symbol','?')}* "
-            f"| `{format_price(event.get('price'))}`"
+            f"| `{format_price(event.get('price'))}`\n"
+            f"🕒 {format_baku_time(event.get('time'))}"
         )
     return "".join(lines)
 
@@ -754,7 +772,7 @@ def process_telegram_commands(open_signals, history):
             elif command == "/scan":
                 reply = "🔎 Komanda qəbul edildi. Bu workflow işə düşən kimi bazar skanı aparılır."
             elif command == "/status":
-                last = LAST_SCAN_AT or "Məlumat yoxdur"
+                last = format_baku_time(LAST_SCAN_AT) or "Məlumat yoxdur"
                 reply = (
                     "🟢 *Bot statusu*\n"
                     f"Son skan: `{last}`\n"
@@ -778,7 +796,7 @@ def process_telegram_commands(open_signals, history):
 # ========== MAIN ==========
 def main():
     global LAST_SCAN_AT
-    print(f"🔍 Scan: {datetime.now(timezone.utc).isoformat()}")
+    print(f"🔍 Scan (Baku): {datetime.now(BAKU_TZ).strftime('%d.%m.%Y %H:%M:%S')}")
 
     cooldowns, open_signals, history = load_state()
     migrate_signal_ids(open_signals, history)
@@ -822,7 +840,7 @@ def main():
                     send_telegram(
                         f"🛡 *SL VURULDU*: {symbol}\n"
                         f"Entry: `{format_price(entry)}` | SL: `{format_price(sl)}`\n"
-                        f"1m minimum: `{format_price(candle_low)}`\nVaxt: `{candle_time}`"
+                        f"1m minimum: `{format_price(candle_low)}`\nVaxt: `{format_baku_time(candle_time)}`"
                     )
                     status = "SL"
                     break
@@ -834,7 +852,7 @@ def main():
                     send_telegram(
                         f"✅ *TP1 VURULDU*: {symbol}\n"
                         f"Entry: `{format_price(entry)}` | TP1: `{format_price(tp1)}`\n"
-                        f"1m maksimum: `{format_price(candle_high)}`\nVaxt: `{candle_time}`"
+                        f"1m maksimum: `{format_price(candle_high)}`\nVaxt: `{format_baku_time(candle_time)}`"
                     )
                     status = "TP1"
 
@@ -845,7 +863,7 @@ def main():
                     send_telegram(
                         f"🎯 *TP2 VURULDU*: {symbol}\n"
                         f"Entry: `{format_price(entry)}` | TP2: `{format_price(tp2)}`\n"
-                        f"1m maksimum: `{format_price(candle_high)}`\nVaxt: `{candle_time}`"
+                        f"1m maksimum: `{format_price(candle_high)}`\nVaxt: `{format_baku_time(candle_time)}`"
                     )
                     status = "TP2"
                     break
@@ -895,7 +913,8 @@ def main():
                 f"💰 **Entry**: `{format_price(entry)}`\n"
                 f"🛡 **SL**: `{format_price(sl)}` (-{SL_PCT}%)\n"
                 f"🎯 **TP1**: `{format_price(tp1)}` (+3%)\n"
-                f"🎯 **TP2**: `{format_price(tp2)}` (+5%)\n\n"
+                f"🎯 **TP2**: `{format_price(tp2)}` (+5%)\n"
+                f"🕒 **Vaxt**: `{format_baku_time(now_iso)}`\n\n"
                 f"📊 **Detallar:**\n{detail_text}"
             )
 
@@ -926,6 +945,7 @@ def main():
     sheet_ok = sync_to_sheet(open_signals, history)
     save_state(cooldowns, open_signals, history)
 
+    print(f"🕒 Son skan vaxtı (Baku): {format_baku_time(LAST_SCAN_AT)}")
     print(
         f"🏁 Bitdi. {signals_sent} yeni siqnal. Açıq: {len(open_signals)}. "
         f"Google Sheets: {'OK' if sheet_ok else 'problem/yoxlanmalıdır'}"
