@@ -136,6 +136,51 @@ def get_or_create_worksheet(spreadsheet, title, rows, cols):
         return spreadsheet.add_worksheet(title=title, rows=rows, cols=cols)
 
 
+def _number_key(value):
+    try:
+        return format(float(value), ".12g")
+    except (TypeError, ValueError):
+        return str(value or "")
+
+
+def make_signal_id(signal):
+    """Create a stable ID; legacy signals use their original entry timestamp when available."""
+    if signal.get("signal_id"):
+        return str(signal["signal_id"])
+    identity = "|".join([
+        str(signal.get("symbol", "")),
+        str(signal.get("entry_time") or signal.get("time") or "legacy"),
+        _number_key(signal.get("entry")),
+    ])
+    return "SIG-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()[:16]
+
+
+def migrate_signal_ids(open_signals, history):
+    """Backfill IDs in chronological order without inventing missing timestamps."""
+    latest_id_by_key = {}
+    for event in history:
+        key = (str(event.get("symbol", "")), _number_key(event.get("entry")))
+        if event.get("signal_id"):
+            sid = str(event["signal_id"])
+        elif event.get("event") == "SİQNAL":
+            sid = make_signal_id({
+                "symbol": event.get("symbol"),
+                "entry": event.get("entry"),
+                "entry_time": event.get("time"),
+            })
+        else:
+            sid = latest_id_by_key.get(key) or make_signal_id({
+                "symbol": event.get("symbol"), "entry": event.get("entry")
+            })
+        event["signal_id"] = sid
+        latest_id_by_key[key] = sid
+
+    for signal in open_signals:
+        signal["signal_id"] = make_signal_id(signal)
+
+    return open_signals, history
+
+
 def make_event_id(event):
     if event.get("event_id"):
         return str(event["event_id"])
@@ -153,95 +198,205 @@ def make_event_id(event):
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
 
+def import_legacy_sheet_history(worksheet, history):
+    """Recover old event rows already in Sheets if they are absent from last_sent.json."""
+    try:
+        values = worksheet.get_all_values()
+    except Exception:
+        return
+    if not values:
+        return
+
+    headers = values[0]
+    if "Hadisə" not in headers or "Simvol" not in headers:
+        return
+
+    known_ids = {make_event_id(event) for event in history}
+    positions = {name: index for index, name in enumerate(headers)}
+
+    def cell(row, name):
+        index = positions.get(name)
+        return row[index] if index is not None and index < len(row) else ""
+
+    imported = []
+    for row in values[1:]:
+        event = {
+            "symbol": cell(row, "Simvol"),
+            "event": cell(row, "Hadisə"),
+            "price": cell(row, "Qiymət"),
+            "time": cell(row, "Vaxt"),
+            "details": cell(row, "Detallar"),
+            "entry": cell(row, "Entry"),
+            "sl": cell(row, "SL"),
+            "tp1": cell(row, "TP1"),
+            "tp2": cell(row, "TP2"),
+            "event_id": cell(row, "Event ID"),
+        }
+        if not event["symbol"] or not event["event"]:
+            continue
+        event_id = make_event_id(event)
+        if event_id not in known_ids:
+            event["event_id"] = event_id
+            imported.append(event)
+            known_ids.add(event_id)
+
+    if imported:
+        history.extend(imported)
+        history.sort(key=lambda item: str(item.get("time", "")))
+        print(f"Google Sheets: Köhnə vərəqdən {len(imported)} hadisə bərpa edildi.")
+
+
+def add_signal_event(history, signal, event_name, price, event_time, details=""):
+    history.append({
+        "signal_id": signal["signal_id"],
+        "symbol": signal.get("symbol", ""),
+        "event": event_name,
+        "price": price,
+        "time": event_time,
+        "details": details or f"Entry {format_price(signal.get('entry'))} -> {event_name}",
+        "entry": signal.get("entry"),
+        "sl": signal.get("sl"),
+        "tp1": signal.get("tp1"),
+        "tp2": signal.get("tp2"),
+    })
+
+
+def build_history_rows(open_signals, history):
+    """Collapse event-based legacy history into one row per signal."""
+    migrate_signal_ids(open_signals, history)
+    grouped = {}
+
+    for event in history:
+        sid = event["signal_id"]
+        row = grouped.setdefault(sid, {
+            "id": sid, "symbol": event.get("symbol", ""),
+            "entry": event.get("entry", ""), "signal_time": "",
+            "sl": event.get("sl", ""), "sl_time": "",
+            "tp1": event.get("tp1", ""), "tp1_time": "",
+            "tp2": event.get("tp2", ""), "tp2_time": "",
+            "status": "", "last_event": "", "last_price": "",
+            "last_time": "", "details": "",
+        })
+        for field in ("symbol", "entry", "sl", "tp1", "tp2"):
+            if event.get(field) not in (None, ""):
+                row[field] = event[field]
+
+        name = str(event.get("event", "" )).upper()
+        event_time = event.get("time", "")
+        if name == "SİQNAL":
+            row["signal_time"] = event_time or row["signal_time"]
+            row["status"] = "OPEN"
+        elif name == "TP1":
+            row["tp1_time"] = row["tp1_time"] or event_time
+            row["status"] = "TP1"
+        elif name == "TP2":
+            row["tp2_time"] = event_time or row["tp2_time"]
+            row["status"] = "TP2"
+        elif name == "SL":
+            row["sl_time"] = event_time or row["sl_time"]
+            row["status"] = "SL"
+
+        if name:
+            row["last_event"] = name
+            row["last_price"] = event.get("price", "")
+            row["last_time"] = event_time
+            row["details"] = event.get("details", "")
+
+    # Current open signals are authoritative for their present status.
+    for signal in open_signals:
+        sid = signal["signal_id"]
+        row = grouped.setdefault(sid, {
+            "id": sid, "symbol": signal.get("symbol", ""),
+            "entry": signal.get("entry", ""), "signal_time": "",
+            "sl": signal.get("sl", ""), "sl_time": "",
+            "tp1": signal.get("tp1", ""), "tp1_time": "",
+            "tp2": signal.get("tp2", ""), "tp2_time": "",
+            "status": "", "last_event": "", "last_price": "",
+            "last_time": "", "details": "",
+        })
+        row.update({
+            "symbol": signal.get("symbol", row["symbol"]),
+            "entry": signal.get("entry", row["entry"]),
+            "signal_time": signal.get("entry_time", row["signal_time"]),
+            "sl": signal.get("sl", row["sl"]),
+            "tp1": signal.get("tp1", row["tp1"]),
+            "tp2": signal.get("tp2", row["tp2"]),
+            "tp1_time": signal.get("tp1_time", row["tp1_time"]),
+            "tp2_time": signal.get("tp2_time", row["tp2_time"]),
+            "sl_time": signal.get("sl_time", row["sl_time"]),
+            "status": signal.get("status", "OPEN"),
+        })
+        if signal.get("tp1_time") and not row["last_event"]:
+            row["last_event"] = "TP1"
+            row["last_time"] = signal["tp1_time"]
+
+    return sorted(grouped.values(), key=lambda item: item.get("signal_time") or "")
+
+
 def sync_to_sheet(open_signals, history):
     spreadsheet = get_gsheet()
     if spreadsheet is None:
         return False
 
     all_ok = True
+    migrate_signal_ids(open_signals, history)
 
-    # Open signals worksheet
+    # Open signals worksheet: only signals still being monitored.
     try:
+        headers = [
+            "ID", "Simvol", "Entry", "Siqnal vaxtı", "SL qiyməti",
+            "TP1 qiyməti", "TP2 qiyməti", "Status", "TP1 vaxtı",
+        ]
         ws_open = get_or_create_worksheet(
-            spreadsheet, "Açıq Siqnallar", rows=200, cols=10
+            spreadsheet, "Açıq Siqnallar", rows=max(200, len(open_signals) + 1), cols=len(headers)
         )
-        open_rows = [[
-            "Simvol", "Entry", "SL (-2%)", "TP1 (+3%)", "TP2 (+5%)",
-            "Status", "Yazılma vaxtı",
-        ]]
+        if hasattr(ws_open, "resize"):
+            ws_open.resize(rows=max(200, len(open_signals) + 1), cols=len(headers))
+        open_rows = [headers]
         for signal in open_signals:
             open_rows.append([
-                signal.get("symbol", ""),
-                format_price(signal.get("entry")),
-                format_price(signal.get("sl")),
-                format_price(signal.get("tp1")),
-                format_price(signal.get("tp2")),
-                signal.get("status", "OPEN"),
-                signal.get("entry_time", ""),
+                signal.get("signal_id", ""), signal.get("symbol", ""),
+                format_price(signal.get("entry")), signal.get("entry_time", ""),
+                format_price(signal.get("sl")), format_price(signal.get("tp1")),
+                format_price(signal.get("tp2")), signal.get("status", "OPEN"),
+                signal.get("tp1_time", ""),
             ])
-
         ws_open.clear()
-        ws_open.update(
-            range_name="A1", values=open_rows, value_input_option="RAW"
-        )
+        ws_open.update(range_name="A1", values=open_rows, value_input_option="RAW")
         print(f"Google Sheets: Açıq Siqnallar yeniləndi ({len(open_signals)} siqnal).")
     except Exception as e:
         all_ok = False
         print(f"Google Sheets open-signals sync error: {type(e).__name__}: {e!r}")
         traceback.print_exc()
 
-    # History worksheet
+    # History worksheet: one consolidated row per signal, including migrated old events.
     try:
-        ws_hist = get_or_create_worksheet(
-            spreadsheet, "Tarixçə", rows=2000, cols=10
-        )
         headers = [
-            "Simvol", "Hadisə", "Qiymət", "Vaxt", "Detallar",
-            "Entry", "SL", "TP1", "TP2", "Event ID",
+            "ID", "Simvol", "Entry", "Siqnal vaxtı", "SL qiyməti", "SL vaxtı",
+            "TP1 qiyməti", "TP1 vaxtı", "TP2 qiyməti", "TP2 vaxtı", "Status",
+            "Son hadisə", "Son hadisə qiyməti", "Son hadisə vaxtı", "Detallar",
         ]
-        current_header = ws_hist.row_values(1)
-        if current_header != headers:
-            ws_hist.update(
-                range_name="A1:J1", values=[headers], value_input_option="RAW"
-            )
-
-        existing_ids = set(ws_hist.col_values(10)[1:])
-        rows_to_append = []
-        events_to_mark_synced = []
-
-        for event in history:
-            event_id = make_event_id(event)
-            event["event_id"] = event_id
-            if event.get("synced"):
-                continue
-            if event_id in existing_ids:
-                events_to_mark_synced.append(event)
-                continue
-
-            rows_to_append.append([
-                event.get("symbol", ""),
-                event.get("event", ""),
-                format_price(event.get("price")),
-                event.get("time", ""),
-                event.get("details", ""),
-                format_price(event.get("entry")),
-                format_price(event.get("sl")),
-                format_price(event.get("tp1")),
-                format_price(event.get("tp2")),
-                event_id,
+        ws_hist = get_or_create_worksheet(
+            spreadsheet, "Tarixçə", rows=2000, cols=len(headers)
+        )
+        import_legacy_sheet_history(ws_hist, history)
+        rows = [headers]
+        for item in build_history_rows(open_signals, history):
+            rows.append([
+                item.get("id", ""), item.get("symbol", ""),
+                format_price(item.get("entry")), item.get("signal_time", ""),
+                format_price(item.get("sl")), item.get("sl_time", ""),
+                format_price(item.get("tp1")), item.get("tp1_time", ""),
+                format_price(item.get("tp2")), item.get("tp2_time", ""),
+                item.get("status", ""), item.get("last_event", ""),
+                format_price(item.get("last_price")), item.get("last_time", ""),
+                item.get("details", ""),
             ])
-            events_to_mark_synced.append(event)
-            existing_ids.add(event_id)
-
-        if rows_to_append:
-            ws_hist.append_rows(rows_to_append, value_input_option="RAW")
-            print(f"Google Sheets: Tarixçəyə {len(rows_to_append)} yeni hadisə yazıldı.")
-        else:
-            print("Google Sheets: Tarixçəyə əlavə ediləcək yeni hadisə yoxdur.")
-
-        for event in events_to_mark_synced:
-            event["synced"] = True
-
+        if hasattr(ws_hist, "resize"):
+            ws_hist.resize(rows=max(2000, len(rows) + 1), cols=len(headers))
+        ws_hist.clear()
+        ws_hist.update(range_name="A1", values=rows, value_input_option="RAW")
+        print(f"Google Sheets: Tarixçə yeniləndi ({len(rows) - 1} siqnal).")
     except Exception as e:
         all_ok = False
         print(f"Google Sheets history sync error: {type(e).__name__}: {e!r}")
@@ -438,10 +593,11 @@ def main():
     print(f"🔍 Scan: {datetime.now(timezone.utc).isoformat()}")
 
     cooldowns, open_signals, history = load_state()
+    migrate_signal_ids(open_signals, history)
     now_ts = time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
 
-    # Check open signals for TP/SL hits
+    # Check all active signals. TP1 is a milestone, not a closing event.
     if open_signals:
         symbols = [signal["symbol"] for signal in open_signals]
         prices = fetch_current_prices(symbols)
@@ -454,29 +610,16 @@ def main():
                 still_open.append(signal)
                 continue
 
+            signal.setdefault("signal_id", make_signal_id(signal))
             entry = float(signal["entry"])
             sl = float(signal["sl"])
             tp1 = float(signal["tp1"])
             tp2 = float(signal["tp2"])
             status = signal.get("status", "OPEN")
-            hit = None
+            closed = False
 
-            if status == "OPEN":
-                if current_price <= sl:
-                    hit = "SL"
-                elif current_price >= tp2:
-                    hit = "TP2"
-                elif current_price >= tp1:
-                    hit = "TP1"
-                    signal["status"] = "TP1"
-            elif status == "TP1":
-                if current_price <= sl:
-                    hit = "SL"
-                elif current_price >= tp2:
-                    hit = "TP2"
-
-            if hit:
-                messages = {
+            def record_hit(hit_name, target_price):
+                message = {
                     "TP1": (
                         f"✅ **TP1 VURULDU**: {symbol}\n"
                         f"Entry: `{format_price(entry)}` | TP1: `{format_price(tp1)}`\n"
@@ -492,17 +635,34 @@ def main():
                         f"Entry: `{format_price(entry)}` | SL: `{format_price(sl)}`\n"
                         f"Cari: `{format_price(current_price)}`"
                     ),
-                }
-                send_telegram(messages[hit])
-                print(f"{hit}: {symbol}")
-                history.append({
-                    "symbol": symbol, "event": hit, "price": current_price,
-                    "time": now_iso, "details": f"Entry {format_price(entry)} -> {hit}",
-                    "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2,
-                    "synced": False,
-                })
-                continue
-            still_open.append(signal)
+                }[hit_name]
+                send_telegram(message)
+                add_signal_event(
+                    history, signal, hit_name, current_price, now_iso,
+                    f"Entry {format_price(entry)} -> {hit_name}"
+                )
+                signal[hit_name.lower() + "_time"] = now_iso
+                print(f"{hit_name}: {symbol}")
+
+            if current_price <= sl:
+                record_hit("SL", sl)
+                signal["status"] = "SL"
+                closed = True
+            elif status == "OPEN" and current_price >= tp1:
+                # Record TP1 first even if a fast move has already crossed TP2.
+                record_hit("TP1", tp1)
+                signal["status"] = "TP1"
+                if current_price >= tp2:
+                    record_hit("TP2", tp2)
+                    signal["status"] = "TP2"
+                    closed = True
+            elif status == "TP1" and current_price >= tp2:
+                record_hit("TP2", tp2)
+                signal["status"] = "TP2"
+                closed = True
+
+            if not closed:
+                still_open.append(signal)
 
         open_signals = still_open
 
@@ -549,12 +709,15 @@ def main():
             if send_telegram(message):
                 signals_sent += 1
                 cooldowns[symbol] = now_ts
-                open_signals.append({
+                new_signal = {
                     "symbol": symbol, "entry": entry, "sl": sl,
                     "tp1": tp1, "tp2": tp2, "status": "OPEN",
                     "entry_time": now_iso,
-                })
+                }
+                new_signal["signal_id"] = make_signal_id(new_signal)
+                open_signals.append(new_signal)
                 history.append({
+                    "signal_id": new_signal["signal_id"],
                     "symbol": symbol, "event": "SİQNAL", "price": entry,
                     "time": now_iso,
                     "details": (
@@ -562,11 +725,10 @@ def main():
                         f"TP2 {format_price(tp2)}"
                     ),
                     "entry": entry, "sl": sl, "tp1": tp1, "tp2": tp2,
-                    "synced": False,
                 })
                 print(f"✅ Telegram-a göndərildi: {symbol}")
 
-    # Sync before saving so successful synced flags are persisted.
+    # Sync the complete history, then persist any migrated IDs.
     sheet_ok = sync_to_sheet(open_signals, history)
     save_state(cooldowns, open_signals, history)
 
