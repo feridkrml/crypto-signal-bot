@@ -812,6 +812,10 @@ def main():
     print(f"🔍 Scan: {format_baku_time(datetime.now(timezone.utc).isoformat())} (Bakı)")
 
     cooldowns, open_signals, history = load_state()
+      open_signals = [
+        s for s in open_signals
+        if s.get("symbol") != "USDG/USDT"
+    ]
     migrate_signal_ids(open_signals, history)
     now_ts = time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
