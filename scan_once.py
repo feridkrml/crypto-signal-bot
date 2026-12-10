@@ -496,7 +496,7 @@ def get_candidates():
         tickers = exchange.fetch_tickers()
         candidates = []
         skip_bases = {
-            "USDC", "USDT","USDG" "USD", "USDD", "USDP", "FDUSD",
+            "USDC", "USDT","USDG", "USD", "USDD", "USDP", "FDUSD",
             "TUSD", "PYUSD", "EUR", "GBP", "TRY", "XAUT",
         }
         leveraged_suffixes = ("3L", "3S", "5L", "5S", "BULL", "BEAR", "HEDGE")
