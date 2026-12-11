@@ -308,7 +308,7 @@ def build_history_rows(open_signals, history):
             if event.get(field) not in (None, ""):
                 row[field] = event[field]
 
-        name = str(event.get("event", "")).upper()
+        name = str(event.get("event", "" )).upper()
         event_time = event.get("time", "")
         if name == "SİQNAL":
             row["signal_time"] = event_time or row["signal_time"]
@@ -329,6 +329,7 @@ def build_history_rows(open_signals, history):
             row["last_time"] = event_time
             row["details"] = event.get("details", "")
 
+    # Current open signals are authoritative for their present status.
     for signal in open_signals:
         sid = signal["signal_id"]
         row = grouped.setdefault(sid, {
@@ -367,6 +368,7 @@ def sync_to_sheet(open_signals, history):
     all_ok = True
     migrate_signal_ids(open_signals, history)
 
+    # Open signals worksheet: only signals still being monitored.
     try:
         headers = [
             "ID", "Simvol", "Entry", "Siqnal vaxtı", "SL qiyməti",
@@ -394,6 +396,7 @@ def sync_to_sheet(open_signals, history):
         print(f"Google Sheets open-signals sync error: {type(e).__name__}: {e!r}")
         traceback.print_exc()
 
+    # History worksheet: one consolidated row per signal, including migrated old events.
     try:
         headers = [
             "ID", "Simvol", "Entry", "Siqnal vaxtı", "SL qiyməti", "SL vaxtı",
@@ -438,10 +441,17 @@ def add_indicators(df):
     df["ema_200"] = df["close"].ewm(span=200).mean()
 
     delta = df["close"].diff()
-    gain = delta.where(delta > 0, 0).rolling(14).mean()
-    loss = -delta.where(delta < 0, 0).rolling(14).mean()
-    rs = gain / loss.replace(0, np.nan)
-    df["rsi"] = 100 - (100 / (1 + rs))
+    gain = delta.where(delta > 0, 0.0).rolling(14).mean()
+    loss = (-delta.where(delta < 0, 0.0)).rolling(14).mean()
+    rsi = pd.Series(np.nan, index=df.index, dtype="float64")
+    both_zero = (gain == 0) & (loss == 0)
+    loss_zero = (loss == 0) & (gain > 0)
+    normal = ~(both_zero | loss_zero) & gain.notna() & loss.notna()
+    rsi.loc[both_zero] = 50.0
+    rsi.loc[loss_zero] = 100.0
+    rs = gain.loc[normal] / loss.loc[normal]
+    rsi.loc[normal] = 100.0 - (100.0 / (1.0 + rs))
+    df["rsi"] = rsi
 
     ema12 = df["close"].ewm(span=12).mean()
     ema26 = df["close"].ewm(span=26).mean()
@@ -496,6 +506,8 @@ def has_unresolved_signal(symbol, open_signals, history):
     ):
         return True
 
+    # Also check consolidated history rows in case a signal was recorded in history
+    # without reaching final SL or TP2
     for row in build_history_rows(open_signals, history):
         if row.get("symbol") == symbol and str(row.get("status", "")).upper() not in ("SL", "TP2", ""):
             return True
@@ -508,7 +520,7 @@ def get_candidates():
         tickers = exchange.fetch_tickers()
         candidates = []
         skip_bases = {
-            "USDC", "USDT", "USDG", "RLUSD", "USD", "USDD", "USDP", "FDUSD",
+            "USDC", "USDT","USDG","RLUSD", "USD", "USDD", "USDP", "FDUSD",
             "TUSD", "PYUSD", "EUR", "GBP", "TRY", "XAUT",
         }
         leveraged_suffixes = ("3L", "3S", "5L", "5S", "BULL", "BEAR", "HEDGE")
@@ -551,9 +563,9 @@ def check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull=True):
     if df_15m is None or df_1h is None or df_4h is None:
         return 0, {}, False
 
-    l15 = df_15m.iloc[-1]
-    l1h = df_1h.iloc[-1]
-    l4h = df_4h.iloc[-1]
+    l15 = df_15m.iloc[-2]
+    l1h = df_1h.iloc[-2]
+    l4h = df_4h.iloc[-2]
     score = 0
     details = {}
 
@@ -591,6 +603,7 @@ def check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull=True):
     score += int(btc_bull)
     details["btc"] = f"BTC:{'✅' if btc_bull else '❌'}"
 
+    # Vacib şərtlər: 4-lü Baza (RSI, MACD, BB Width, BB Pos) + Trend 4h hamısı ✅ olmalıdır
     required_ok = all([
         trend_4h,
         rsi_ok,
@@ -626,6 +639,12 @@ def parse_iso_ms(value):
 
 
 def fetch_signal_candles(signal, now_ms):
+    """Fetch closed 1m candles since the last successful check.
+
+    On the first run after this upgrade, backfill starts at the signal entry time.
+    The exchange returns at most 100 candles per request; subsequent workflow runs
+    continue from the last examined candle until the backlog is cleared.
+    """
     symbol = signal["symbol"]
     since = signal.get("last_checked_ms")
     if since is None:
@@ -638,6 +657,7 @@ def fetch_signal_candles(signal, now_ms):
         bars = exchange.fetch_ohlcv(
             symbol, timeframe="1m", since=int(since), limit=100
         )
+        # Exclude the currently forming candle; evaluate only completed minutes.
         closed = [bar for bar in bars if int(bar[0]) + 60_000 <= now_ms]
         return closed
     except Exception as e:
@@ -752,7 +772,7 @@ def format_history(history, limit=10):
     labels = {"SİQNAL": "🚀 Siqnal", "TP1": "✅ TP1", "TP2": "🎯 TP2", "SL": "🛡 SL"}
     lines = ["🧾 *Son hadisələr*"]
     for event in history[-limit:][::-1]:
-        name = str(event.get("event", "")).upper()
+        name = str(event.get("event", "" )).upper()
         lines.append(
             f"\n{labels.get(name, name)} — *{event.get('symbol','?')}* "
             f"| `{format_price(event.get('price'))}` "
@@ -762,6 +782,7 @@ def format_history(history, limit=10):
 
 
 def process_telegram_commands(open_signals, history):
+    """Poll Telegram updates once per scheduled run and accept only configured chat."""
     global TELEGRAM_OFFSET
     updates = telegram_api(
         "getUpdates",
@@ -818,16 +839,31 @@ def process_telegram_commands(open_signals, history):
             print(f"Telegram command processing error: {type(e).__name__}: {e}")
 
 
+
 # ========== MAIN ==========
 def main():
     global LAST_SCAN_AT
     print(f"🔍 Scan: {format_baku_time(datetime.now(timezone.utc).isoformat())} (Bakı)")
 
     cooldowns, open_signals, history = load_state()
+
+    # Ləğv edilməsi istənilən mövcud siqnalları (məs., USDG/USDT, RLUSD/USDT) təmizlə
+    blocked_symbols = {"USDG/USDT", "RLUSD/USDT"}
+    before_open = len(open_signals)
+    before_hist = len(history)
+    open_signals = [s for s in open_signals if s.get("symbol") not in blocked_symbols]
+    history = [h for h in history if h.get("symbol") not in blocked_symbols]
+    if len(open_signals) != before_open or len(history) != before_hist:
+        print(
+            f"🧹 Təmizləmə: {before_open - len(open_signals)} açıq siqnal və "
+            f"{before_hist - len(history)} tarixçə qeydi silindi ({', '.join(sorted(blocked_symbols))})."
+        )
     migrate_signal_ids(open_signals, history)
     now_ts = time.time()
     now_iso = datetime.now(timezone.utc).isoformat()
 
+    # First update every active signal from completed 1-minute candles.
+    # Telegram commands are answered only after these statuses are refreshed.
     if open_signals:
         still_open = []
         now_ms = int(time.time() * 1000)
@@ -849,6 +885,8 @@ def main():
                 candle_ts, candle_open, candle_high, candle_low, candle_close, _ = candle
                 candle_time = datetime.fromtimestamp(candle_ts / 1000, tz=timezone.utc).isoformat()
 
+                # If both sides were touched inside one 1m candle, order is unknowable.
+                # Use SL-first as the conservative assumption and record the ambiguity.
                 if float(candle_low) <= sl:
                     add_signal_event(
                         history, signal, "SL", sl, candle_time,
@@ -888,6 +926,7 @@ def main():
                     break
 
             if candles:
+                # Advance only through the last completed candle successfully examined.
                 signal["last_checked_ms"] = int(candles[-1][0]) + 60_000
 
             if signal.get("status") not in ("SL", "TP2"):
@@ -895,8 +934,10 @@ def main():
 
         open_signals = still_open
 
+    # Answer Telegram commands after refreshing signal statuses, so /open is current.
     process_telegram_commands(open_signals, history)
 
+    # Scan for new signals
     btc_bull = get_btc_trend()
     print(f"₿ BTC trend: {'bullish ✅' if btc_bull else 'bearish ❌'}")
     candidates = get_candidates()
@@ -922,18 +963,18 @@ def main():
             print(f"      {line}")
 
         if required_ok and score >= 3:
-            entry = float(df_15m.iloc[-1]["close"])
+            entry = float(df_15m.iloc[-2]["close"])
             sl = entry * (1 - SL_PCT / 100)
             tp1 = entry * 1.03
             tp2 = entry * 1.05
 
             message = (
-                f"🚀 **SİQNAL**: {symbol} (Score: {score}/5)\n"
-                f"💰 **Entry**: `{format_price(entry)}`\n"
-                f"🛡 **SL**: `{format_price(sl)}` (-{SL_PCT}%)\n"
-                f"🎯 **TP1**: `{format_price(tp1)}` (+3%)\n"
-                f"🎯 **TP2**: `{format_price(tp2)}` (+5%)\n\n"
-                f"📊 **Detallar:**\n{detail_text}"
+                f"🚀 *SİQNAL*: {symbol} (Score: {score}/5)\n"
+                f"💰 *Entry*: `{format_price(entry)}`\n"
+                f"🛡 *SL*: `{format_price(sl)}` (-{SL_PCT}%)\n"
+                f"🎯 *TP1*: `{format_price(tp1)}` (+3%)\n"
+                f"🎯 *TP2*: `{format_price(tp2)}` (+5%)\n\n"
+                f"📊 *Detallar:*\n{detail_text}"
             )
 
             if send_telegram(message):
@@ -958,6 +999,7 @@ def main():
                 })
                 print(f"✅ Telegram-a göndərildi: {symbol}")
 
+    # Record the completed run, sync Sheets, then persist state and Telegram offset.
     LAST_SCAN_AT = datetime.now(timezone.utc).isoformat()
     sheet_ok = sync_to_sheet(open_signals, history)
     save_state(cooldowns, open_signals, history)
