@@ -491,6 +491,23 @@ def fetch_ohlcv(symbol, timeframe):
         return None
 
 
+def has_unresolved_signal(symbol, open_signals, history):
+    """Return True if symbol currently has an open/TP1 signal without final SL or TP2."""
+    if any(
+        sig.get("symbol") == symbol and sig.get("status") not in ("SL", "TP2")
+        for sig in open_signals
+    ):
+        return True
+
+    # Also check consolidated history rows in case a signal was recorded in history
+    # without reaching final SL or TP2
+    for row in build_history_rows(open_signals, history):
+        if row.get("symbol") == symbol and str(row.get("status", "")).upper() not in ("SL", "TP2", ""):
+            return True
+
+    return False
+
+
 def get_candidates():
     try:
         tickers = exchange.fetch_tickers()
@@ -545,31 +562,31 @@ def check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull=True):
     score = 0
     details = {}
 
-    trend_1h = l1h["ema_50"] > l1h["ema_200"]
-    trend_4h = l4h["ema_50"] > l4h["ema_200"]
+    trend_1h = bool(l1h["ema_50"] > l1h["ema_200"])
+    trend_4h = bool(l4h["ema_50"] > l4h["ema_200"])
     score += int(trend_1h and trend_4h)
     details["trend"] = (
         f"Trend:1h{'✅' if trend_1h else '❌'} 4h{'✅' if trend_4h else '❌'}"
     )
 
-    rsi_ok = 40 < l15["rsi"] < 60
-    macd_ok = l15["macd_hist"] > 0
+    rsi_ok = bool(40 < l15["rsi"] < 60)
+    macd_ok = bool(l15["macd_hist"] > 0)
     score += int(rsi_ok and macd_ok)
     details["momentum"] = (
         f"Mom:RSI{l15['rsi']:.0f}{'✅' if rsi_ok else '❌'} "
         f"MACD{'✅' if macd_ok else '❌'}"
     )
 
-    bb_squeeze = l15["bb_width"] < 0.07
-    bb_position = l15["bb_pos"] < 0.5
+    bb_squeeze = bool(l15["bb_width"] < 0.07)
+    bb_position = bool(l15["bb_pos"] < 0.5)
     score += int(bb_squeeze and bb_position)
     details["bb"] = (
         f"BB:W{l15['bb_width']:.3f}{'✅' if bb_squeeze else '❌'} "
         f"Pos{l15['bb_pos']:.2f}{'✅' if bb_position else '❌'}"
     )
 
-    volume_ok = l15["vol_ratio"] > 1.3
-    cvd_ok = l15["cvd"] > 0
+    volume_ok = bool(l15["vol_ratio"] > 1.3)
+    cvd_ok = bool(l15["cvd"] > 0)
     score += int(volume_ok and cvd_ok)
     details["volume"] = (
         f"Vol:{l15['vol_ratio']:.2f}x{'✅' if volume_ok else '❌'} "
@@ -578,7 +595,17 @@ def check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull=True):
 
     score += int(btc_bull)
     details["btc"] = f"BTC:{'✅' if btc_bull else '❌'}"
-    return score, details
+
+    # Vacib şərtlər: 4-lü Baza (RSI, MACD, BB Width, BB Pos) + Trend 4h hamısı ✅ olmalıdır
+    required_ok = all([
+        trend_4h,
+        rsi_ok,
+        macd_ok,
+        bb_squeeze,
+        bb_position,
+    ])
+    details["required"] = f"Vacib (4-lü Baza + 4h):{'✅' if required_ok else '❌'}"
+    return score, details, required_ok
 
 
 def fetch_current_prices(symbols):
@@ -902,21 +929,21 @@ def main():
         if symbol in cooldowns and now_ts - cooldowns[symbol] < COOLDOWN_HOURS * 3600:
             print(f"  {symbol} skip (cooldown)")
             continue
-        if any(signal["symbol"] == symbol for signal in open_signals):
-            print(f"  {symbol} skip (already open)")
+        if has_unresolved_signal(symbol, open_signals, history):
+            print(f"  {symbol} skip (unresolved signal: waiting for SL or TP2)")
             continue
 
         df_15m = fetch_ohlcv(symbol, "15m")
         df_1h = fetch_ohlcv(symbol, "1h")
         df_4h = fetch_ohlcv(symbol, "4h")
-        score, details = check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull)
+        score, details, required_ok = check_confluence(symbol, df_15m, df_1h, df_4h, btc_bull)
         detail_text = "\n".join(details.values())
 
         print(f"  {symbol} | Score: {score}/5")
         for line in details.values():
             print(f"      {line}")
 
-        if score >= 3:
+        if required_ok and score >= 3:
             entry = float(df_15m.iloc[-1]["close"])
             sl = entry * (1 - SL_PCT / 100)
             tp1 = entry * 1.03
