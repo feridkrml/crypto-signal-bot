@@ -51,8 +51,8 @@ CHAT_ID = os.getenv("CHAT_ID")
 API_URL = f"https://api.telegram.org/bot{API_TOKEN}" if API_TOKEN else None
 
 COOLDOWN_FILE = "last_sent.json"
-COOLDOWN_HOURS = 2
-SL_PCT = 2
+COOLDOWN_HOURS = 4
+SL_PCT = 2.5
 
 GOOGLE_CREDS_JSON = os.getenv("GOOGLE_SERVICE_ACCOUNT_JSON")
 GOOGLE_SHEET_ID = os.getenv("GOOGLE_SHEET_ID")
@@ -520,8 +520,9 @@ def get_candidates():
         tickers = exchange.fetch_tickers()
         candidates = []
         skip_bases = {
-            "USDC", "USDT","USDG","RLUSD", "USD", "USDD", "USDP", "FDUSD",
-            "TUSD", "PYUSD", "EUR", "GBP", "TRY", "XAUT",
+            "USDC", "USDT", "USDG", "RLUSD", "USD", "USDD", "USDP", "FDUSD",
+            "TUSD", "PYUSD", "EUR", "GBP", "TRY", "XAUT", "PAXG",
+            "XGOOGL", "XNVDA", "XMU", "XSKHY", "XSOXS", "XSPY",
         }
         leveraged_suffixes = ("3L", "3S", "5L", "5S", "BULL", "BEAR", "HEDGE")
 
