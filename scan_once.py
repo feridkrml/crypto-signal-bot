@@ -523,6 +523,15 @@ def get_candidates():
             "USDC", "USDT", "USDG", "RLUSD", "USD", "USDD", "USDP", "FDUSD",
             "TUSD", "PYUSD", "EUR", "GBP", "TRY", "XAUT", "PAXG",
             "XGOOGL", "XNVDA", "XMU", "XSKHY", "XSOXS", "XSPY",
+            "XCRCL", "XMSTR", "XPL", "XQQQ", "XSOXL", "XSPCX",
+        }
+        # Binance Spot-da təsdiqlənmiş əsas coinlər (blok xətası olmadan süzgəc üçün)
+        allowed_binance_bases = {
+            "AAVE", "ADA", "ALGO", "ALLO", "ARB", "AVAX", "BCH", "BNB",
+            "DOGE", "ENA", "ETH", "FIL", "HYPE", "JTO", "LINK", "LIT",
+            "LTC", "MON", "NEAR", "PEPE", "PROS", "PUMP", "SHIB", "SOL",
+            "STRK", "SUI", "TAO", "TRUMP", "TRX", "VVV", "WLD", "WLFI",
+            "WOO", "XLM", "XRP", "ZEC", "ZETA", "ZRO",
         }
         leveraged_suffixes = ("3L", "3S", "5L", "5S", "BULL", "BEAR", "HEDGE")
 
@@ -532,7 +541,7 @@ def get_candidates():
             if not ticker.get("quoteVolume"):
                 continue
             base = symbol.replace("/USDT", "")
-            if base in skip_bases or base.endswith(leveraged_suffixes):
+            if base in skip_bases or base not in allowed_binance_bases or base.endswith(leveraged_suffixes):
                 continue
             if ticker["quoteVolume"] < 2_000_000:
                 continue
